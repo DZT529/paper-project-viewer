@@ -1,4 +1,4 @@
-# Scientific Project Viewer｜科研项目透视与审阅工作台（v1.5.1）
+# Scientific Project Viewer｜科研项目透视与审阅工作台（v1.5.2）
 
 > **阿杜与猫 · Scientific Skills** 系列独立模块。  
 > 用 Python 标准库生成本地审阅网页。无需 Git 或改稿台账。扫描器只读论文目录，批注另存，可按作者要求交给写作 Agent。
@@ -16,6 +16,8 @@
 > 用 scientific-project-viewer 打开内置合成样例，生成离线审阅网页并打开。把网页存到样例目录之外。
 
 本项目采用 [MIT 许可](LICENSE)。Word 公式转换模块沿用 [PaperDiff 的 MIT 许可](scripts/PAPERDIFF_LICENSE.txt)。
+
+CLI 的 JSON 输出字段、版本标识、隐私范围和退出码见 [CLI JSON 输出约定](CLI_JSON.md)。
 
 ## 30 秒开箱体验（使用内置虚构样例）
 
@@ -76,7 +78,7 @@ python -B -X utf8 scripts/read_comments.py --viewer "<LIVE_URL>" --root "<项目
 
 省略 `--latest 2` 读取全部当前待办。指定范围可加 `--revision 6 --comment-id c1 --comment-id c2`。脚本先核对项目和收件箱，再筛选稿件、图件和回执，最后按创建时间选取。关联批注保留所有选句。部分完成的意见附原回执，已执行的意见跳过。需确认、已拒绝或定位依据变化的意见单列在 `review_required`，旧版和未匹配文件的意见单列在 `inactive_comments`。两类均只显示定位信息与状态，不自动执行。读取命令不会改稿或写回执。
 
-## 真实支持矩阵（v1.5.1）
+## 真实支持矩阵（v1.5.2）
 
 | 维度 | 当前已实现能力 |
 | :--- | :--- |
@@ -110,6 +112,7 @@ Skill 包包含 `SKILL.md`、扫描脚本和 HTML 模板。Agent 应从宿主提
 ```text
 scientific-project-viewer/
 ├── SKILL.md                  # Agent Skill 规范与 CLI 指南
+├── CLI_JSON.md               # CLI 与批注读取 JSON 输出约定
 ├── WORD_DISCOVERY.md         # Word 项目识别、限制与回归依据
 ├── LEDGER_SPEC.md            # 纯追加式改稿与批注回执账本规范（Plan B）
 ├── README.md                 # 项目说明、30 秒体验与支持矩阵

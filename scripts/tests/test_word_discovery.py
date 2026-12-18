@@ -94,6 +94,8 @@ class WordDiscoveryTests(unittest.TestCase):
         jp = self.out / "index.json"
         args = ["--root", str(self.root), "--index-only", "--json", str(jp)]
         self.assertEqual(sp.main(args), 0)
+        index = json.loads(jp.read_text(encoding="utf-8"))
+        self.assertEqual(index["schema"], "scientific-project-viewer.index.v1")
         self.assertIn("clean.docx", jp.read_text(encoding="utf-8"))
         self.assertNotIn("Measurements of", jp.read_text(encoding="utf-8"))
         self.assertEqual(sp.main(args + ["--share"]), 2)

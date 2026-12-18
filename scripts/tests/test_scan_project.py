@@ -1252,6 +1252,48 @@ assert.strictEqual(pane.scrollTop, 980);
         self.assertEqual(model["diagnostics"]["missing_figures"], [])
         self.assertGreaterEqual(len(model["archives"]), 2)
 
+        summary = sp.serialize_summary(model)
+        self.assertEqual(summary["schema"], "scientific-project-viewer.summary.v1")
+        self.assertEqual(summary["diagnostics"], model["diagnostics"])
+        self.assertIn("archives", summary)
+        self.assertNotIn("archive_candidates", summary)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output_root = Path(tmp)
+            summary_json = output_root / "summary.json"
+            summary_html = output_root / "summary.html"
+            self.assertEqual(
+                sp.main(["--root", str(fixture_dir), "--out", str(summary_html), "--json", str(summary_json)]),
+                0,
+            )
+            emitted_summary = json.loads(summary_json.read_text(encoding="utf-8"))
+            self.assertEqual(emitted_summary["schema"], "scientific-project-viewer.summary.v1")
+            self.assertIn("diagnostics", emitted_summary)
+
+            share_json = output_root / "share.json"
+            share_html = output_root / "share.html"
+            self.assertEqual(
+                sp.main(["--root", str(fixture_dir), "--share", "--out", str(share_html), "--json", str(share_json)]),
+                0,
+            )
+            emitted_share = json.loads(share_json.read_text(encoding="utf-8"))
+            self.assertEqual(emitted_share["schema"], "scientific-project-viewer.summary.v1")
+            self.assertTrue(emitted_share["share_mode"])
+            self.assertEqual(
+                set(emitted_share),
+                {
+                    "schema",
+                    "project_id",
+                    "project_name",
+                    "venue",
+                    "version_tag",
+                    "share_mode",
+                    "active_manuscripts",
+                    "figures",
+                    "diffs",
+                },
+            )
+
         html_share = sp.render_html_document(model, share_mode=True)
         self.assertIn("fig-curtain-range", html_share)
         self.assertIn("reader-search", html_share)
@@ -1286,6 +1328,7 @@ assert.strictEqual(pane.scrollTop, 980);
             self.assertTrue(any(n.endswith("scripts/paperdiff_omml.py") for n in names))
             self.assertTrue(any(n.endswith("scripts/PAPERDIFF_LICENSE.txt") for n in names))
             self.assertIn("scientific-project-viewer/LICENSE", names)
+            self.assertIn("scientific-project-viewer/CLI_JSON.md", names)
             self.assertTrue(any("fixtures/synthetic-paper/" in n for n in names))
             self.assertFalse(any("report.html" in n for n in names))
             self.assertFalse(any("local-preview" in n for n in names))

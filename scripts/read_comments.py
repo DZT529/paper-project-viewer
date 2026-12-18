@@ -62,7 +62,8 @@ def read_handoff(viewer, project, inbox, *, latest=False, revision=None, ids=())
     if revision is not None and revision != packet["revision"]:
         raise ValueError("收件箱版本已变更，请重新核对批注。")
     result = select_comments(state, packet["comments"], latest, ids)
-    return dict(result, project_root=str(project), inbox_path=str(inbox),
+    return dict(result, schema="scientific-project-viewer.comment-handoff.v1",
+                project_root=str(project), inbox_path=str(inbox),
                 version=state["version_tag"], revision=packet["revision"],
                 current_manuscripts=sorted(active_manuscripts), rev_token=live.get("rev_token"))
 

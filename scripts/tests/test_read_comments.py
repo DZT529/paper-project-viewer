@@ -65,6 +65,7 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(state.write_comments(comments, 0, {})[0], 200)
                 before = inbox.read_bytes()
                 result = rc.read_handoff(url, root, inbox, revision=1)
+                self.assertEqual(result["schema"], "scientific-project-viewer.comment-handoff.v1")
                 self.assertEqual(len(result["comments"]), 13)
                 self.assertEqual(len(result["comments"][7]["points"]), 2)
                 self.assertEqual(rc.read_handoff(url, root, inbox, latest=2)["comments"], result["comments"][-2:])
