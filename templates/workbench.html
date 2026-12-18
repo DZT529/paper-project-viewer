@@ -3073,14 +3073,14 @@
 
       function commentMatchesCurrentProject(c) {
         if (!c) return false;
-        if (c.target_type === "figure") return true;
-
-        if (!c.file) return true;
-        return (DATA.manuscripts || []).some(function (m) { return m.curr_rel === c.file; });
+        if (c.target_type === "figure") {
+          return (DATA.figures || []).some(f => f.label === c.figure && f.rel_path === c.file);
+        }
+        return (DATA.manuscripts || []).some(m => !m.is_readonly && m.curr_rel === c.file);
       }
 
       function isLegacyComment(c) {
-        return !!(c && c.target_type !== "figure" && c.file && !commentMatchesCurrentProject(c));
+        return !!c && !commentMatchesCurrentProject(c);
       }
 
       function findElByAttrs(root, selector, attrPairs) {
@@ -4854,7 +4854,7 @@
         }
         var legacyCmts = state.comments.filter(isLegacyComment);
         if (legacyCmts.length) {
-          html.push('<details class="noise-box" style="margin-top:10px;"><summary>旧版文件批注 (' + legacyCmts.length + ') · 已排除出当前导出</summary>');
+          html.push('<details class="noise-box" style="margin-top:10px;"><summary>旧版文件批注 (' + legacyCmts.length + ') · 未完成 ' + inactiveCount() + ' 条 · 已排除出当前导出</summary>');
           legacyCmts.forEach(function (lc) {
             html.push(
               '<div class="cmt-card" style="opacity:0.8;">' +
@@ -5328,13 +5328,18 @@
       // =====================================================================
       // Export / Import Comments (Agent Handoff Loop)
       // =====================================================================
+      function inactiveCount() {
+        return state.comments.filter(c => isLegacyComment(c) &&
+          DATA.comment_results?.[c.comment_id]?.resolution !== "applied").length;
+      }
+
       function getExportableComments() {
         var active = state.comments.filter(commentMatchesCurrentProject);
         if (!state.exportPendingOnly) return active;
         var results = DATA.comment_results || {};
         return active.filter(function (c) {
           var r = results[c.comment_id];
-          return !(r && r.resolution === "applied");
+          return !r || r.resolution === "partial";
         });
       }
 
@@ -5342,7 +5347,9 @@
         var list = getExportableComments();
         var statEl = document.getElementById("export-pending-stat");
         if (statEl) {
-          statEl.textContent = "将导出 " + list.length + " / " + state.comments.length + " 条";
+          var excluded = inactiveCount();
+          statEl.textContent = "将导出 " + list.length + " / " + state.comments.length + " 条" +
+            (excluded ? " · 旧版或未匹配文件另有 " + excluded + " 条未完成" : "");
         }
         document.getElementById("export-preview").textContent = buildAgentMarkdown();
       }
@@ -5350,7 +5357,7 @@
       function buildAgentMarkdown() {
         var exportList = getExportableComments();
         if (!exportList.length) {
-          return state.comments.length ? "所有批注均已标记为 applied，暂无待处理项。" : "当前暂无批注。";
+          return state.comments.length ? "当前筛选下没有可导出的批注。请查看旧版批注及处理状态。" : "当前暂无批注。";
         }
         var lines = [
           "# 论文审阅批注修改清单",

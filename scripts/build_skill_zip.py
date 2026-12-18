@@ -16,6 +16,8 @@ ALLOWLIST_FILES = (
     "README.md",
     "WORD_DISCOVERY.md",
     "scripts/scan_project.py",
+    "scripts/read_comments.py",
+    "scripts/tests/test_read_comments.py",
     "scripts/word_discovery.py",
     "scripts/measurement_changes.py",
     "scripts/paperdiff_omml.py",
@@ -51,7 +53,7 @@ def build_zip(version: str, out_path: Path | None = None) -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build allowlisted skill release ZIP.")
-    parser.add_argument("--version", default="1.5.0", help="Release version tag (default: 1.5.0).")
+    parser.add_argument("--version", default="1.5.1", help="Release version tag (default: 1.5.1).")
     args = parser.parse_args()
     out = build_zip(args.version)
     print(str(out))

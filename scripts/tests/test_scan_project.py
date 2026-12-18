@@ -1280,6 +1280,8 @@ assert.strictEqual(pane.scrollTop, 980);
                 names = zf.namelist()
             self.assertTrue(any(n.endswith("templates/workbench.html") for n in names))
             self.assertTrue(any(n.endswith("scripts/build_skill_zip.py") for n in names))
+            self.assertIn("scientific-project-viewer/scripts/read_comments.py", names)
+            self.assertIn("scientific-project-viewer/scripts/tests/test_read_comments.py", names)
             self.assertTrue(any(n.endswith("scripts/measurement_changes.py") for n in names))
             self.assertTrue(any(n.endswith("scripts/paperdiff_omml.py") for n in names))
             self.assertTrue(any(n.endswith("scripts/PAPERDIFF_LICENSE.txt") for n in names))
@@ -1620,6 +1622,7 @@ const code = [
   extractFn('generateCommentId'),
   extractFn('commentMatchesCurrentProject'),
   extractFn('isLegacyComment'),
+  extractFn('inactiveCount'),
   extractFn('mergeCommentsThreeWay'),
   extractFn('normalizeFigRefLabel'),
   extractFn('buildRefIndex'),
@@ -1699,6 +1702,12 @@ ctx.state.comments = [
   { comment_id: 'c-old-ver', target_type: 'paragraph', file: 'v1.md', body: 'legacy', created_at: '2026-01-01T00:00:00Z' },
 ];
 assert.strictEqual(ctx.isLegacyComment(ctx.state.comments[1]), true);
+assert.strictEqual(ctx.inactiveCount(), 1);
+ctx.DATA.comment_results['c-old-ver'] = {resolution:'applied'};
+assert.strictEqual(ctx.inactiveCount(), 0);
+ctx.DATA.figures = [{label:'Fig. 1',rel_path:'new.png'}];
+assert.strictEqual(ctx.commentMatchesCurrentProject({target_type:'figure',figure:'Fig. 1',file:'old.png'}), false);
+assert.strictEqual(ctx.commentMatchesCurrentProject({target_type:'figure',figure:'Fig. 1',file:'new.png'}), true);
 assert.strictEqual(ctx.saveEditedComment('c-app', 'please refine further', '改口径'), true);
 assert.strictEqual(ctx.state.comments.length, 3);
 const follow = ctx.state.comments[2];
