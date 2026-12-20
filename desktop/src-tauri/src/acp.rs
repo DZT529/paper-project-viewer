@@ -1,0 +1,382 @@
+//! Agent Client Protocol client: one local agent subprocess, JSON-RPC over stdio.
+//!
+//! Protocol version 1 (v2 is still preview and drops the client filesystem
+//! methods). Each message is one UTF-8 JSON object per line. A reader thread owns
+//! stdout and pushes parsed messages into a channel; requests wait on that channel,
+//! answering the agent's inbound requests as they arrive.
+//!
+//! Permission requests are refused when the agent offers a reject option, and
+//! allowed once otherwise; `fs/write_text_file` is only honoured inside the root.
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+const PROTOCOL_VERSION: u64 = 1;
+const INIT_TIMEOUT: Duration = Duration::from_secs(120);
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Short name -> command line. The Claude adapter was renamed from
+/// `claude-code-acp` to `claude-agent-acp`; Codex's is published by the ACP org.
+pub const PRESETS: &[(&str, &[&str])] = &[
+    ("claude-code", &["npx", "-y", "@zed-industries/claude-agent-acp"]),
+    ("codex", &["npx", "-y", "@agentclientprotocol/codex-acp"]),
+    ("gemini", &["gemini", "--acp"]),
+];
+
+#[derive(Serialize)]
+pub struct AgentInfo {
+    name: &'static str,
+    command: String,
+    available: bool,
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    agents: Vec<AgentInfo>,
+    selected: String,
+    session: bool,
+    busy: bool,
+}
+
+#[derive(Serialize)]
+pub struct Reply {
+    ok: bool,
+    text: String,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Incoming {
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<Value>,
+}
+
+struct Running {
+    child: Child,
+    stdin: ChildStdin,
+    session: Option<String>,
+    inbox: Receiver<Incoming>,
+}
+
+impl Running {
+    fn send(&mut self, message: Value) {
+        if let Ok(line) = serde_json::to_string(&message) {
+            let _ = writeln!(self.stdin, "{line}");
+            let _ = self.stdin.flush();
+        }
+    }
+}
+
+pub struct Agent {
+    root: Arc<Mutex<Option<PathBuf>>>,
+    selected: Arc<Mutex<String>>,
+    running: Arc<Mutex<Option<Running>>>,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Agent {
+            root: Arc::new(Mutex::new(None)),
+            selected: Arc::new(Mutex::new(PRESETS[0].0.to_string())),
+            running: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl Clone for Agent {
+    fn clone(&self) -> Self {
+        Agent {
+            root: Arc::clone(&self.root),
+            selected: Arc::clone(&self.selected),
+            running: Arc::clone(&self.running),
+        }
+    }
+}
+
+impl Agent {
+    pub fn set_root(&self, root: PathBuf) {
+        let changed = self.root.lock().expect("root lock").as_ref() != Some(&root);
+        *self.root.lock().expect("root lock") = Some(root);
+        if changed {
+            self.stop();
+        }
+    }
+
+    pub fn select(&self, name: &str) {
+        if !PRESETS.iter().any(|(preset, _)| *preset == name) {
+            return;
+        }
+        *self.selected.lock().expect("selected lock") = name.to_string();
+        self.stop();
+    }
+
+    pub fn status(&self) -> Status {
+        let running = self.running.lock().expect("agent lock");
+        Status {
+            agents: PRESETS
+                .iter()
+                .map(|(name, argv)| AgentInfo {
+                    name,
+                    command: argv.join(" "),
+                    available: which(argv[0]).is_some(),
+                })
+                .collect(),
+            selected: self.selected.lock().expect("selected lock").clone(),
+            session: running.as_ref().is_some_and(|r| r.session.is_some()),
+            busy: false,
+        }
+    }
+
+    pub fn stop(&self) {
+        let mut slot = self.running.lock().expect("agent lock");
+        if let Some(mut running) = slot.take() {
+            if cfg!(windows) {
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &running.child.id().to_string(), "/T", "/F"])
+                    .output();
+            }
+            let _ = running.child.kill();
+            let _ = running.child.wait();
+        }
+    }
+
+    pub fn send(&self, text: &str) -> Reply {
+        if let Err(message) = self.ensure_session() {
+            return Reply { ok: false, text: String::new(), error: Some(message) };
+        }
+        let mut slot = self.running.lock().expect("agent lock");
+        let Some(running) = slot.as_mut() else {
+            return Reply { ok: false, text: String::new(), error: Some("agent 进程已退出".into()) };
+        };
+        let session = running.session.clone().expect("session started");
+        running.send(json!({
+            "jsonrpc": "2.0", "id": "prompt", "method": "session/prompt",
+            "params": {"sessionId": session, "prompt": [{"type": "text", "text": text}]}
+        }));
+        let deadline = Instant::now() + PROMPT_TIMEOUT;
+        let mut collected = String::new();
+        loop {
+            if Instant::now() > deadline {
+                running.send(json!({
+                    "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}
+                }));
+                return Reply { ok: false, text: collected, error: Some("timeout".into()) };
+            }
+            let Ok(message) = running.inbox.recv_timeout(Duration::from_millis(200)) else {
+                continue;
+            };
+            if message.id.as_ref().and_then(Value::as_str) == Some("prompt") {
+                return match (message.result, message.error) {
+                    (Some(_), _) => Reply { ok: true, text: collected, error: None },
+                    (_, Some(err)) => Reply {
+                        ok: false,
+                        text: collected,
+                        error: Some(err["message"].as_str().unwrap_or("agent 返回错误").to_string()),
+                    },
+                    _ => Reply { ok: false, text: collected, error: Some("空应答".into()) },
+                };
+            }
+            if let Some(chunk) = message.params["update"]["content"]["text"].as_str() {
+                collected.push_str(chunk);
+            }
+            answer(&self.root, running, message);
+        }
+    }
+
+    fn ensure_session(&self) -> Result<(), String> {
+        if self.running.lock().expect("agent lock").as_ref().is_some_and(|r| r.session.is_some()) {
+            return Ok(());
+        }
+        self.stop();
+
+        let name = self.selected.lock().expect("selected lock").clone();
+        let (_, argv) = PRESETS
+            .iter()
+            .find(|(preset, _)| *preset == name.as_str())
+            .ok_or_else(|| format!("未知 agent: {name}"))?;
+        let binary = which(argv[0]).ok_or_else(|| format!("未安装 {}：先装 Node.js 及对应 CLI", argv[0]))?;
+        let root = self
+            .root
+            .lock()
+            .expect("root lock")
+            .clone()
+            .ok_or_else(|| "还没有选择项目文件夹".to_string())?;
+
+        let mut child = Command::new(&binary)
+            .args(&argv[1..])
+            .current_dir(&root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("无法启动 {}: {e}", binary.display()))?;
+        let stdin = child.stdin.take().ok_or("agent 没有 stdin")?;
+        let stdout = child.stdout.take().ok_or("agent 没有 stdout")?;
+        let (tx, inbox) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(message) = serde_json::from_str::<Incoming>(&line) {
+                    if tx.send(message).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let mut running = Running { child, stdin, session: None, inbox };
+        running.send(json!({
+            "jsonrpc": "2.0", "id": "init", "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "clientCapabilities": {"fs": {"readTextFile": true, "writeTextFile": true}},
+                "clientInfo": {"name": "paper-project-viewer", "version": env!("CARGO_PKG_VERSION")}
+            }
+        }));
+        let started = wait(&self.root, &mut running, "init", INIT_TIMEOUT).and_then(|value| {
+            let version = value["protocolVersion"].as_u64();
+            match version {
+                Some(v) if v == PROTOCOL_VERSION => Ok(()),
+                other => Err(format!("agent 协议版本不匹配: {other:?}")),
+            }
+        });
+        let created = started.and_then(|_| {
+            running.send(json!({
+                "jsonrpc": "2.0", "id": "new", "method": "session/new",
+                "params": {"cwd": root.display().to_string(), "mcpServers": []}
+            }));
+            wait(&self.root, &mut running, "new", INIT_TIMEOUT)
+                .and_then(|value| value["sessionId"].as_str().map(str::to_string).ok_or_else(|| "agent 没有返回 sessionId".to_string()))
+        });
+        match created {
+            Ok(session) => {
+                running.session = Some(session);
+                *self.running.lock().expect("agent lock") = Some(running);
+                Ok(())
+            }
+            Err(message) => {
+                let _ = running.child.kill();
+                Err(message)
+            }
+        }
+    }
+}
+
+fn wait(root: &Arc<Mutex<Option<PathBuf>>>, running: &mut Running, id: &str, timeout: Duration) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Instant::now() > deadline {
+            return Err(format!("agent 没有在 {}s 内应答 {id}", timeout.as_secs()));
+        }
+        let Ok(message) = running.inbox.recv_timeout(Duration::from_millis(200)) else {
+            continue;
+        };
+        if message.id.as_ref().and_then(Value::as_str) == Some(id) {
+            return match (message.result, message.error) {
+                (Some(value), _) => Ok(value),
+                (_, Some(err)) => Err(err["message"].as_str().unwrap_or("agent 返回错误").to_string()),
+                _ => Err("agent 的应答既无 result 也无 error".to_string()),
+            };
+        }
+        answer(root, running, message);
+    }
+}
+
+fn answer(root: &Arc<Mutex<Option<PathBuf>>>, running: &mut Running, message: Incoming) {
+    let (Some(id), Some(method)) = (message.id, message.method) else {
+        return;
+    };
+    let result = match method.as_str() {
+        "session/request_permission" => Ok(permission(&message.params)),
+        "fs/read_text_file" => read_file(root, &message.params),
+        "fs/write_text_file" => write_file(root, &message.params),
+        other => Err((-32601, format!("未实现: {other}"))),
+    };
+    let reply = match result {
+        Ok(value) => json!({"jsonrpc": "2.0", "id": id, "result": value}),
+        Err((code, text)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": text}}),
+    };
+    running.send(reply);
+}
+
+fn permission(params: &Value) -> Value {
+    let options = params["options"].as_array().cloned().unwrap_or_default();
+    if options.iter().any(|o| o["kind"] == "reject_once") {
+        return json!({"outcome": {"outcome": "cancelled"}});
+    }
+    options
+        .iter()
+        .find(|o| o["kind"] == "allow_once")
+        .or_else(|| options.iter().find(|o| o["kind"] == "allow_always"))
+        .map(|o| json!({"outcome": {"outcome": "selected", "optionId": o["optionId"]}}))
+        .unwrap_or_else(|| json!({"outcome": {"outcome": "cancelled"}}))
+}
+
+fn resolved_inside(root: &Arc<Mutex<Option<PathBuf>>>, path: &PathBuf) -> bool {
+    let Ok(root) = root.lock().expect("root lock").clone().ok_or(()) else {
+        return false;
+    };
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    path.canonicalize().is_ok_and(|target| target.starts_with(&root))
+}
+
+fn read_file(root: &Arc<Mutex<Option<PathBuf>>>, params: &Value) -> Result<Value, (i32, String)> {
+    let target = PathBuf::from(params["path"].as_str().unwrap_or_default());
+    if !resolved_inside(root, &target) {
+        return Err((-32002, format!("拒绝读取项目之外的路径: {}", target.display())));
+    }
+    let content = std::fs::read_to_string(&target).map_err(|e| (-32002, e.to_string()))?;
+    let start = params["line"].as_u64().map(|n| (n.saturating_sub(1)) as usize);
+    let content = match start {
+        None => content,
+        Some(start) => {
+            let lines: Vec<&str> = content.lines().skip(start).collect();
+            match params["limit"].as_u64() {
+                Some(limit) => lines[..lines.len().min(limit as usize)].join("\n"),
+                None => lines.join("\n"),
+            }
+        }
+    };
+    Ok(json!({"content": content}))
+}
+
+fn write_file(root: &Arc<Mutex<Option<PathBuf>>>, params: &Value) -> Result<Value, (i32, String)> {
+    let target = PathBuf::from(params["path"].as_str().unwrap_or_default());
+    let parent_ok = target
+        .parent()
+        .is_some_and(|parent| parent.canonicalize().is_ok_and(|p| root.lock().expect("root lock").as_ref().is_some_and(|r| p.starts_with(r))));
+    if !parent_ok {
+        return Err((-32002, format!("拒绝写入项目之外的路径: {}", target.display())));
+    }
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&target, params["content"].as_str().unwrap_or_default())
+        .map(|_| json!({}))
+        .map_err(|e| (-32603, e.to_string()))
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let exts: &[&str] = if cfg!(windows) { &["exe", "cmd", "bat"] } else { &[""] };
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        exts.iter()
+            .map(|ext| if ext.is_empty() { dir.join(name) } else { dir.join(format!("{name}.{ext}")) })
+            .find(|candidate| candidate.is_file())
+    })
+}

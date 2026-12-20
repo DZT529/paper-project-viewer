@@ -1,0 +1,175 @@
+//! Project side: list a folder, read text files, and drive the Python scanner.
+//!
+//! Reading is confined to the chosen root. The scanner is the repository's own
+//! `scripts/scan_project.py`, invoked through an interpreter found on the machine;
+//! nothing is written into the project folder.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::Serialize;
+
+const TEXT_SUFFIXES: &[&str] = &["md", "txt", "tex", "json", "yaml", "yml", "csv", "py"];
+const SKIP_DIRS: &[&str] = &[".git", "__pycache__", "node_modules", ".venv"];
+const MAX_TEXT: usize = 200_000;
+
+#[derive(Serialize)]
+pub struct Entry {
+    name: String,
+    path: String,
+    dir: bool,
+    size: Option<u64>,
+    suffix: String,
+}
+
+#[derive(Serialize)]
+pub struct Review {
+    path: String,
+    html: String,
+}
+
+fn entry(path: &Path) -> std::io::Result<Entry> {
+    let meta = path.metadata()?;
+    Ok(Entry {
+        name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: path.display().to_string(),
+        dir: meta.is_dir(),
+        size: meta.is_file().then_some(meta.len()),
+        suffix: path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
+            .unwrap_or_default(),
+    })
+}
+
+pub fn list(root: &Path) -> Result<Vec<Entry>, String> {
+    let mut entries: Vec<Entry> = std::fs::read_dir(root)
+        .map_err(|e| format!("无法读取 {}: {e}", root.display()))?
+        .filter_map(|item| item.ok())
+        .filter(|item| {
+            !SKIP_DIRS
+                .iter()
+                .any(|skip| item.file_name().to_string_lossy() == *skip)
+        })
+        .filter_map(|item| entry(&item.path()).ok())
+        .collect();
+    entries.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(entries)
+}
+
+fn inside(root: &Path, path: &Path) -> bool {
+    path.starts_with(root)
+}
+
+pub fn list_child(root: &Path, path: &str) -> Result<Vec<Entry>, String> {
+    let target = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| format!("{path}: {e}"))?;
+    if !inside(root, &target) {
+        return Err(format!("{path} 不在所选项目目录内"));
+    }
+    list(&target)
+}
+
+pub fn read_text(root: &Path, path: &str) -> Result<String, String> {
+    let target = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| format!("{path}: {e}"))?;
+    if !inside(root, &target) {
+        return Err(format!("{path} 不在所选项目目录内"));
+    }
+    let suffix = target
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !TEXT_SUFFIXES.contains(&suffix.as_str()) {
+        return Err(format!(".{suffix} 不按文本预览"));
+    }
+    let bytes = std::fs::read(&target).map_err(|e| format!("{path}: {e}"))?;
+    let end = bytes.len().min(MAX_TEXT);
+    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
+}
+
+/// Find a Python: `PPV_PYTHON`, then `python`/`py` on PATH.
+fn python() -> Result<String, String> {
+    if let Ok(explicit) = std::env::var("PPV_PYTHON") {
+        return Ok(explicit);
+    }
+    for name in ["python", "python3", "py"] {
+        if which(name).is_some() {
+            return Ok(name.to_string());
+        }
+    }
+    Err("找不到 Python 3.10+：请安装 Python，或设 PPV_PYTHON 指向解释器".to_string())
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let exts = if cfg!(windows) {
+        vec!["exe", "cmd", "bat"]
+    } else {
+        vec![""]
+    };
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).find_map(|dir| {
+        exts.iter().map(|ext| {
+            if ext.is_empty() {
+                dir.join(name)
+            } else {
+                dir.join(format!("{name}.{ext}"))
+            }
+        })
+        .find(|candidate| candidate.is_file())
+    })
+}
+
+fn scanner() -> Result<PathBuf, String> {
+    // The scanner lives beside the binary in a bundle, or a few levels up in a checkout.
+    if let Ok(explicit) = std::env::var("PPV_SCANNER") {
+        return Ok(PathBuf::from(explicit));
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("scripts").join("scan_project.py"));
+            candidates.push(dir.join("..").join("..").join("scripts").join("scan_project.py"));
+            candidates.push(dir.join("..").join("..").join("..").join("scripts").join("scan_project.py"));
+        }
+    }
+    candidates.push(PathBuf::from("scripts").join("scan_project.py"));
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| "找不到 scripts/scan_project.py：请从仓库根目录运行，或把 scripts/ 放到程序旁边".to_string())
+}
+
+pub fn render(root: &Path) -> Result<Review, String> {
+    let scan = scanner()?;
+    let out = std::env::temp_dir()
+        .join("paper-project-viewer")
+        .join(format!("{}.html", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into())));
+    std::fs::create_dir_all(out.parent().expect("temp dir has a parent"))
+        .map_err(|e| format!("无法创建临时目录: {e}"))?;
+
+    let output = Command::new(python()?)
+        .arg("-B")
+        .arg("-X")
+        .arg("utf8")
+        .arg(&scan)
+        .arg("--root")
+        .arg(root)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .map_err(|e| format!("无法运行扫描器: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "扫描失败（{}）：{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let html = std::fs::read_to_string(&out).map_err(|e| format!("读取页面失败: {e}"))?;
+    Ok(Review { path: out.display().to_string(), html })
+}

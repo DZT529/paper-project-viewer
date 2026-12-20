@@ -17,3 +17,7 @@ Thumbs.db
 # optional desktop workbench
 src/**/__pycache__/
 *.egg-info/
+
+# Rust / Tauri build output
+desktop/src-tauri/target/
+desktop/src-tauri/gen/schemas/
