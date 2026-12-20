@@ -52,3 +52,13 @@ pyinstaller --windowed --onedir --name ScientificProjectViewer ^
 
 - 工作台对项目目录只读；除 agent 请求且位于项目根目录内的写入外，不创建、不改名、不删除文件。
 - 历史对比与批注页面保持只读，agent 只在用户输入时被调用。
+## 已验证 / 未验证
+
+已在本机实测：窗口打开与三栏渲染、选目录后的目录树、JS→Python 桥接（agent 下拉由 Python 填充）、
+生成审阅页面并写入临时目录（样例项目 792 KB）、`py -m paper_viewer DIR` 直接打开目录、
+`py -m paper_viewer.selftest DIR` 端到端自检。
+
+未验证：接真实 agent 跑完整一轮。本机 `claude-agent-acp` 返回
+`Authentication required`（无独立 Anthropic 登录），`codex-acp` 返回
+`CODEX_API_KEY or OPENAI_API_KEY is not set`；两者都是凭据问题，不是协议问题——
+握手、版本协商、错误回传都已实测通过。协议层用假 agent 覆盖在 `tests/test_acp.py`。

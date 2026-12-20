@@ -134,7 +134,10 @@ class AgentPanel:
     # -- process and session ------------------------------------------------
 
     def _start(self):
-        argv = PRESETS[self.selected]
+        argv = list(PRESETS[self.selected])
+        # On Windows npx resolves to npx.CMD, which CreateProcess won't find by bare
+        # name: hand Popen the full path instead.
+        argv[0] = shutil.which(argv[0]) or argv[0]
         with open(self._log_path(self.selected), "w", encoding="utf-8") as log:
             self._proc = subprocess.Popen(
                 argv,

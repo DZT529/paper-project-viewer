@@ -76,7 +76,7 @@ def render(root, out_path):
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(html, encoding="utf-8")
-    return out
+    return {"path": str(out), "html": html}
 
 
 def manifest(root):

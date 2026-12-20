@@ -20,58 +20,64 @@ OUT_DIR = Path(tempfile.gettempdir()) / "paper-project-viewer"
 
 
 class Api:
+    # Attributes stay private on purpose: pywebview reflects every public attribute
+    # of js_api objects, and a Window among them recurses through .NET's
+    # AccessibilityObject until the UI thread blocks.
     def __init__(self, agent: AgentPanel):
-        self.agent = agent
-        self.root = None
-        self.window = None
+        self._agent = agent
+        self._root = None
+        self._window = None
 
     def pick_folder(self):
-        picked = self.window.create_file_dialog(webview.FOLDER_DIALOG)
+        picked = self._window.create_file_dialog(webview.FOLDER_DIALOG)
         if not picked:
             return None
         return self.load(str(Path(picked[0]).resolve()))
 
     def load(self, root):
-        self.root = root
-        self.agent.set_root(root)
+        self._root = root
+        self._agent.set_root(root)
         return {"root": root, "children": project.tree(root)}
 
     def children(self, path):
         return project.tree(path)
 
     def open_text(self, path):
-        return project.read_text(self.root, path)
+        return project.read_text(self._root, path)
 
     def build_review(self):
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        out = project.render(self.root, OUT_DIR / (Path(self.root).name + ".html"))
-        return str(out)
+        return project.render(self._root, OUT_DIR / (Path(self._root).name + ".html"))
 
     def summary(self):
-        return project.analyze(self.root)
+        return project.analyze(self._root)
 
     def ask(self, text):
         """把用户的指令和当前审阅上下文交给选中的 ACP agent。"""
-        return self.agent.send(text)
+        return self._agent.send(text)
 
     def agent_status(self):
-        return self.agent.status()
+        return self._agent.status()
 
     def set_agent(self, name):
-        return self.agent.select(name)
+        return self._agent.select(name)
 
 
 def run(start=None):
     agent = AgentPanel()
     api = Api(agent)
+    page = UI.read_text(encoding="utf-8")
+    initial = api.load(str(Path(start).resolve())) if start else None
+    payload = json.dumps(initial, ensure_ascii=False).replace("</", "<\\/")
+    page = page.replace("{{INITIAL}}", payload)
     window = webview.create_window(
         "Paper Project Viewer",
-        html=UI.read_text(encoding="utf-8"),
+        html=page,
         js_api=api,
         width=1280,
         height=860,
         min_size=(940, 620),
     )
-    api.window = window
+    api._window = window
     webview.start(gui="edgechromium")
     agent.shutdown()

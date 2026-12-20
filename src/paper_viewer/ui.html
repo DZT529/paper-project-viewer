@@ -71,6 +71,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
+const INITIAL = {{INITIAL}};
 let root = null;
 
 function el(tag, cls, text) {
@@ -148,9 +149,9 @@ async function buildReview() {
   $("empty").hidden = true;
   const p = $("preview");
   p.hidden = false;
-  p.removeAttribute("srcdoc");
-  p.src = "file:///" + page.replace(/\\/g, "/");
-  $("hint").textContent = page;
+  p.removeAttribute("src");
+  p.srcdoc = page.html;
+  $("hint").textContent = page.path;
 }
 
 function toggleText() {
@@ -194,6 +195,7 @@ async function sendAsk() {
 }
 
 window.addEventListener("pywebviewready", refreshAgents);
+if (INITIAL) showFolder(INITIAL);
 </script>
 </body>
 </html>
