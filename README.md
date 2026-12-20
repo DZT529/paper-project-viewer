@@ -15,6 +15,8 @@
 
 > 用 scientific-project-viewer 打开内置合成样例，生成离线审阅网页并打开。把网页存到样例目录之外。
 
+想不开命令行、直接在窗口里选文件夹看目录和多版本对比？`src/paper_viewer/` 是可选的桌面工作台（pywebview + ACP agent 对话），技能本体不依赖它；见 [桌面工作台](docs/workbench.md)。
+
 本项目采用 [MIT 许可](LICENSE)。Word 公式转换模块沿用 [PaperDiff 的 MIT 许可](scripts/PAPERDIFF_LICENSE.txt)。
 
 ## 30 秒开箱体验（使用内置虚构样例）

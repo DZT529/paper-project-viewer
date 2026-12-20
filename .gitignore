@@ -13,3 +13,7 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 Thumbs.db
+
+# optional desktop workbench
+src/**/__pycache__/
+*.egg-info/
