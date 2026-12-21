@@ -3,6 +3,7 @@
 //! Reading is confined to the chosen root. The scanner is the repository's own
 //! `scripts/scan_project.py`, invoked through an interpreter found on the machine;
 //! nothing is written into the project folder.
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -25,6 +26,16 @@ pub struct Entry {
 pub struct Review {
     path: String,
     html: String,
+}
+
+/// A text file opened in the middle pane. `truncated` means only the first
+/// `MAX_TEXT` bytes are shown; the page says so rather than showing a silent cut.
+#[derive(Serialize)]
+pub struct Text {
+    name: String,
+    content: String,
+    truncated: bool,
+    size: u64,
 }
 
 fn entry(path: &Path) -> std::io::Result<Entry> {
@@ -59,27 +70,25 @@ pub fn list(root: &Path) -> Result<Vec<Entry>, String> {
     Ok(entries)
 }
 
-fn inside(root: &Path, path: &Path) -> bool {
-    path.starts_with(root)
+/// The one place a path from the page becomes a path on disk: canonicalised, then
+/// checked against the root. Everything else takes the result of this, so no other
+/// function has to repeat the check.
+fn resolve(root: &Path, path: &str) -> Result<PathBuf, String> {
+    let target = PathBuf::from(path)
+        .canonicalize()
+        .map_err(|e| format!("{path}: {e}"))?;
+    if !target.starts_with(root) {
+        return Err(format!("{path} 不在所选项目目录内"));
+    }
+    Ok(target)
 }
 
 pub fn list_child(root: &Path, path: &str) -> Result<Vec<Entry>, String> {
-    let target = PathBuf::from(path)
-        .canonicalize()
-        .map_err(|e| format!("{path}: {e}"))?;
-    if !inside(root, &target) {
-        return Err(format!("{path} 不在所选项目目录内"));
-    }
-    list(&target)
+    list(&resolve(root, path)?)
 }
 
-pub fn read_text(root: &Path, path: &str) -> Result<String, String> {
-    let target = PathBuf::from(path)
-        .canonicalize()
-        .map_err(|e| format!("{path}: {e}"))?;
-    if !inside(root, &target) {
-        return Err(format!("{path} 不在所选项目目录内"));
-    }
+pub fn read_text(root: &Path, path: &str) -> Result<Text, String> {
+    let target = resolve(root, path)?;
     let suffix = target
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -87,9 +96,23 @@ pub fn read_text(root: &Path, path: &str) -> Result<String, String> {
     if !TEXT_SUFFIXES.contains(&suffix.as_str()) {
         return Err(format!(".{suffix} 不按文本预览"));
     }
-    let bytes = std::fs::read(&target).map_err(|e| format!("{path}: {e}"))?;
-    let end = bytes.len().min(MAX_TEXT);
-    Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    let size = std::fs::metadata(&target).map_err(|e| format!("{path}: {e}"))?.len();
+    // Read at most MAX_TEXT bytes: a large log must not be loaded whole to preview.
+    let mut bytes = Vec::with_capacity(size.min(MAX_TEXT as u64) as usize);
+    std::fs::File::open(&target)
+        .map_err(|e| format!("{path}: {e}"))?
+        .take(MAX_TEXT as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{path}: {e}"))?;
+    Ok(Text {
+        name: target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        content: String::from_utf8_lossy(&bytes).into_owned(),
+        truncated: size > MAX_TEXT as u64,
+        size,
+    })
 }
 
 /// Find a Python: `PPV_PYTHON`, then `python`/`py` on PATH.

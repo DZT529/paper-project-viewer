@@ -1,13 +1,20 @@
 //! Tauri shell for the review workbench.
 //!
 //! The scanner stays where it is (Python, in `scripts/`); this binary only picks a
-//! folder, lists it, streams the generated review page, and talks to a local agent
-//! over ACP. Teammates who only want to read a project can use the bundled Python
-//! scanner offline; nothing here writes into the project folder.
+//! folder, streams the generated review page, and talks to a local agent over ACP.
+//! Nothing here writes into the project folder.
+//!
+//! Operation gating: the window may hold one operation at a time. `start_op` is the
+//! only way to take that slot and it refuses while another is held, so a double
+//! click or a pending prompt cannot start a second scan or a second agent turn.
+//! `cancel_op` releases the slot and marks the work as abandoned, so a result that
+//! still arrives afterwards is discarded instead of landing on a newer page.
 mod acp;
 mod project;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -16,14 +23,32 @@ use tauri_plugin_dialog::DialogExt;
 
 struct AppState {
     root: Mutex<Option<PathBuf>>,
+    /// Operation the window currently holds, if any.
+    current: Mutex<Option<String>>,
+    /// Set when the held operation is cancelled; its late result must be dropped.
+    aborted: Arc<AtomicBool>,
     agent: acp::Agent,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Loaded {
+pub struct Loaded {
     root: String,
+    name: String,
     children: Vec<project::Entry>,
+}
+
+impl Loaded {
+    fn of(root: PathBuf, children: Vec<project::Entry>) -> Self {
+        Loaded {
+            name: root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.display().to_string()),
+            root: root.display().to_string(),
+            children,
+        }
+    }
 }
 
 fn require_root(state: &State<'_, AppState>) -> Result<PathBuf, String> {
@@ -35,11 +60,53 @@ fn require_root(state: &State<'_, AppState>) -> Result<PathBuf, String> {
         .ok_or_else(|| "还没有选择项目文件夹".to_string())
 }
 
+fn release(state: &AppState, op: &str) {
+    let mut current = state.current.lock().expect("current lock");
+    if current.as_deref() == Some(op) {
+        *current = None;
+    }
+    state.aborted.store(false, Ordering::SeqCst);
+}
+
+/// Claims the slot for `op`. `preempt` lets this command replace an earlier run of
+/// the same operation, which is then marked abandoned, so only the newest result is
+/// ever shown.
+fn take(state: &AppState, op: &str, preempt: bool) -> bool {
+    let mut current = state.current.lock().expect("current lock");
+    match current.as_deref() {
+        None => {}
+        Some(held) if preempt && held == op => {
+            state.aborted.store(true, Ordering::SeqCst);
+        }
+        Some(_) => return false,
+    }
+    state.aborted.store(false, Ordering::SeqCst);
+    *current = Some(op.to_string());
+    true
+}
+
+#[tauri::command]
+fn start_op(op: String, preempt: bool, state: State<'_, AppState>) -> bool {
+    take(&state, &op, preempt)
+}
+
+#[tauri::command]
+fn cancel_op(state: State<'_, AppState>) {
+    state.aborted.store(true, Ordering::SeqCst);
+    *state.current.lock().expect("current lock") = None;
+    state.agent.cancel();
+}
+
+#[tauri::command]
+fn busy(state: State<'_, AppState>) -> Option<String> {
+    state.current.lock().expect("current lock").clone()
+}
+
 #[tauri::command]
 fn initial_folder(state: State<'_, AppState>) -> Option<Loaded> {
     let root = state.root.lock().expect("root lock").clone()?;
     let children = project::list(&root).ok()?;
-    Some(Loaded { root: root.display().to_string(), children })
+    Some(Loaded::of(root, children))
 }
 
 #[tauri::command]
@@ -47,10 +114,13 @@ fn load_folder(path: String, state: State<'_, AppState>) -> Result<Loaded, Strin
     let root = PathBuf::from(&path)
         .canonicalize()
         .map_err(|e| format!("无法打开 {path}: {e}"))?;
+    if !root.is_dir() {
+        return Err(format!("{path} 不是文件夹"));
+    }
     let children = project::list(&root)?;
-    *state.root.lock().expect("root lock") = Some(root.clone());
     state.agent.set_root(root.clone());
-    Ok(Loaded { root: root.display().to_string(), children })
+    *state.root.lock().expect("root lock") = Some(root.clone());
+    Ok(Loaded::of(root, children))
 }
 
 #[tauri::command]
@@ -60,18 +130,32 @@ fn list_dir(path: String, state: State<'_, AppState>) -> Result<Vec<project::Ent
 }
 
 #[tauri::command]
-fn read_text(path: String, state: State<'_, AppState>) -> Result<String, String> {
+fn read_text(path: String, state: State<'_, AppState>) -> Result<project::Text, String> {
     let root = require_root(&state)?;
     project::read_text(&root, &path)
 }
 
-/// Runs the bundled scanner (or any Python the user points at) and returns the page.
+/// Scans the project and returns the review page. Held as the `scan` operation;
+/// `preempt` replaces an earlier scan so a second click re-runs instead of waiting.
 #[tauri::command]
-async fn build_review(state: State<'_, AppState>) -> Result<project::Review, String> {
-    let root = require_root(&state)?;
-    tauri::async_runtime::spawn_blocking(move || project::render(&root))
+async fn build_review(preempt: bool, state: State<'_, AppState>) -> Result<project::Review, String> {
+    if !take(&state, "scan", preempt) {
+        return Err("正在扫描，请等这一次结束".into());
+    }
+    let Ok(root) = require_root(&state) else {
+        release(&state, "scan");
+        return Err("还没有选择项目文件夹".into());
+    };
+    let aborted = state.aborted.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || project::render(&root))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+        .and_then(|inner| inner);
+    release(&state, "scan");
+    if aborted.load(Ordering::SeqCst) {
+        return Err("已取消".into());
+    }
+    result
 }
 
 /// Async on purpose: a sync command runs on the main thread, where the blocking
@@ -97,12 +181,28 @@ fn select_agent(name: String, state: State<'_, AppState>) -> acp::Status {
     state.agent.status()
 }
 
+/// One prompt turn with the local agent. Held as the `ask` operation: a second
+/// send while one is running is refused, and `cancel_op` stops the running turn.
 #[tauri::command]
 async fn ask(text: String, state: State<'_, AppState>) -> Result<acp::Reply, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("内容为空".into());
+    }
+    if !take(&state, "ask", false) {
+        return Err("agent 还在回上一条，先取消或等它说完".into());
+    }
     let agent = state.agent.clone();
-    tauri::async_runtime::spawn_blocking(move || agent.send(&text))
+    let aborted = state.aborted.clone();
+    let text = trimmed.to_string();
+    let result = tauri::async_runtime::spawn_blocking(move || agent.send(&text))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    release(&state, "ask");
+    if aborted.load(Ordering::SeqCst) {
+        return Err("已取消".into());
+    }
+    Ok(result)
 }
 
 fn main() {
@@ -110,9 +210,14 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState {
             root: Mutex::new(None),
+            current: Mutex::new(None),
+            aborted: Arc::new(AtomicBool::new(false)),
             agent: acp::Agent::default(),
         })
         .invoke_handler(tauri::generate_handler![
+            start_op,
+            cancel_op,
+            busy,
             initial_folder,
             load_folder,
             list_dir,
@@ -130,8 +235,8 @@ fn main() {
                 let root = PathBuf::from(&arg).canonicalize().unwrap_or_else(|_| PathBuf::from(&arg));
                 if root.is_dir() {
                     let state = app.state::<AppState>();
-                    *state.root.lock().expect("root lock") = Some(root.clone());
-                    state.agent.set_root(root);
+                    state.agent.set_root(root.clone());
+                    *state.root.lock().expect("root lock") = Some(root);
                 }
             }
             Ok(())

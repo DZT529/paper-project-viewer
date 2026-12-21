@@ -49,6 +49,9 @@ pub struct Reply {
     ok: bool,
     text: String,
     error: Option<String>,
+    /// Tool calls the agent made during this turn, in order, as short labels. They
+    /// tell the reader what the agent touched without opening its own transcript.
+    tools: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -141,6 +144,19 @@ impl Agent {
         }
     }
 
+    /// Ask the running turn to stop but keep the subprocess and session for the
+    /// next message; a turn that is not running makes this a no-op.
+    pub fn cancel(&self) {
+        let mut slot = self.running.lock().expect("agent lock");
+        if let Some(running) = slot.as_mut() {
+            if let Some(session) = running.session.clone() {
+                running.send(json!({
+                    "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}
+                }));
+            }
+        }
+    }
+
     pub fn stop(&self) {
         let mut slot = self.running.lock().expect("agent lock");
         if let Some(mut running) = slot.take() {
@@ -156,11 +172,16 @@ impl Agent {
 
     pub fn send(&self, text: &str) -> Reply {
         if let Err(message) = self.ensure_session() {
-            return Reply { ok: false, text: String::new(), error: Some(message) };
+            return Reply { ok: false, text: String::new(), error: Some(message), tools: Vec::new() };
         }
         let mut slot = self.running.lock().expect("agent lock");
         let Some(running) = slot.as_mut() else {
-            return Reply { ok: false, text: String::new(), error: Some("agent 进程已退出".into()) };
+            return Reply {
+                ok: false,
+                text: String::new(),
+                error: Some("agent 进程已退出".into()),
+                tools: Vec::new(),
+            };
         };
         let session = running.session.clone().expect("session started");
         running.send(json!({
@@ -169,29 +190,37 @@ impl Agent {
         }));
         let deadline = Instant::now() + PROMPT_TIMEOUT;
         let mut collected = String::new();
+        let mut tools = Vec::new();
         loop {
             if Instant::now() > deadline {
                 running.send(json!({
                     "jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": session}
                 }));
-                return Reply { ok: false, text: collected, error: Some("timeout".into()) };
+                return Reply { ok: false, text: collected, error: Some("timeout".into()), tools };
             }
             let Ok(message) = running.inbox.recv_timeout(Duration::from_millis(200)) else {
                 continue;
             };
             if message.id.as_ref().and_then(Value::as_str) == Some("prompt") {
                 return match (message.result, message.error) {
-                    (Some(_), _) => Reply { ok: true, text: collected, error: None },
+                    (Some(_), _) => Reply { ok: true, text: collected, error: None, tools },
                     (_, Some(err)) => Reply {
                         ok: false,
                         text: collected,
                         error: Some(err["message"].as_str().unwrap_or("agent 返回错误").to_string()),
+                        tools,
                     },
-                    _ => Reply { ok: false, text: collected, error: Some("空应答".into()) },
+                    _ => Reply { ok: false, text: collected, error: Some("空应答".into()), tools },
                 };
             }
             if let Some(chunk) = message.params["update"]["content"]["text"].as_str() {
                 collected.push_str(chunk);
+            }
+            if message.method.is_none() && message.params["update"]["toolCallId"].is_string() {
+                let update = &message.params["update"];
+                let kind = update["kind"].as_str().unwrap_or("tool");
+                let title = update["title"].as_str().unwrap_or("");
+                tools.push(if title.is_empty() { kind.to_string() } else { format!("{kind}: {title}") });
             }
             answer(&self.root, running, message);
         }
