@@ -19,6 +19,9 @@ const state = {
   hint: '',
   hintBad: false,
   agents: { list: [], selected: '', session: false },
+  versions: null,    // workbench payload pulled from the last review page
+  notes: { pending: 0, total: 0 }, // annotation counts reported by the review page
+  restore: null,     // {label, command} shown in the versions pane; never executed here
   opSeq: 0,          // bumps on cancel/reset so a late reply is ignored
 };
 
@@ -79,6 +82,28 @@ const fmt = size => {
 
 const errText = e => typeof e === 'string' ? e : JSON.stringify(e);
 
+const TEXT_SUFFIXES = ['md', 'txt', 'tex', 'json', 'yaml', 'yml', 'csv', 'py'];
+const isTextRel = rel => TEXT_SUFFIXES.includes((String(rel).split('.').pop() || '').toLowerCase());
+
+// The review page embeds its own payload; the shell reads it back for the
+// versions pane instead of scanning the project a second time.
+function parsePayload(html) {
+  const open = '<script id="workbench-data" type="application/json">';
+  const start = html.indexOf(open);
+  if (start < 0) return null;
+  const from = start + open.length;
+  const end = html.indexOf('</script>', from);
+  if (end < 0) return null;
+  try { return JSON.parse(html.slice(from, end)); } catch { return null; }
+}
+
+// A project-relative path from the payload joined onto the chosen root. Only
+// used for reading and for printing a command the reader runs themselves.
+function joinRoot(rel) {
+  const sep = state.root.includes('\\') ? '\\' : '/';
+  return state.root.replace(/[\\/]+$/, '') + sep + String(rel).replace(/[\\/]/g, sep);
+}
+
 // ---------------------------------------------------------------- render
 
 function setHint(text, bad = false) {
@@ -118,6 +143,13 @@ function render() {
   $('stop').hidden = !busy;
   $('expand').hidden = !showingReview || busy;
   $('expand').textContent = state.wide ? '还原' : '放大';
+  $('handoff').hidden = !showingReview || busy;
+  $('handoff').disabled = !showingReview || busy;
+  $('handoff').textContent = state.notes.pending
+    ? `批注交给 Agent (${state.notes.pending})`
+    : '批注交给 Agent';
+  $('tabVersions').disabled = !state.versions;
+  $('ask').classList.toggle('tall', $('ask').value.length > 180);
   document.body.classList.toggle('wide', state.wide && showingReview);
   $('spinner').hidden = !busy;
   $('statusText').textContent = state.scanning ? '正在扫描项目' : state.asking ? 'agent 工作中' : '';
@@ -147,6 +179,7 @@ function render() {
     : '';
   $('note').classList.toggle('warn', agentMissing);
   for (const chip of document.querySelectorAll('.chip')) chip.disabled = !opened || state.asking || agentMissing;
+  $('chipNotes').disabled = !opened || state.asking || agentMissing || !hasReview;
 }
 
 // ---------------------------------------------------------------- tree
@@ -219,7 +252,9 @@ function resetProject(loaded) {
   Object.assign(state, {
     root: loaded.root, name: loaded.name, tree: loaded.children.map(item => ({ item })),
     selected: null, view: 'empty', review: null, wide: false, scanning: false, asking: false,
+    versions: null, notes: { pending: 0, total: 0 }, restore: null,
   });
+  if (!$('paneVersions').hidden) selectPane('files');
   resetChat();
   showPlaceholder('已打开 ' + loaded.name, '点“生成审阅”看版本脉络与对比，或点左侧文件查看内容。');
   renderTree();
@@ -234,15 +269,20 @@ function clearOutline() {
   $('outline').textContent = '';
   $('outlineCount').textContent = '';
   $('tabOutline').disabled = true;
-  if (!$('paneOutline').hidden) {
-    for (const t of document.querySelectorAll('.tab')) {
-      const on = t.dataset.pane === 'files';
-      t.classList.toggle('on', on);
-      t.setAttribute('aria-selected', on ? 'true' : 'false');
-    }
-    $('paneFiles').hidden = false;
-    $('paneOutline').hidden = true;
+  if (!$('paneOutline').hidden) selectPane('files');
+}
+
+function selectPane(name) {
+  for (const t of document.querySelectorAll('.tab')) {
+    const on = t.dataset.pane === name;
+    t.classList.toggle('on', on);
+    t.setAttribute('aria-selected', on ? 'true' : 'false');
   }
+  $('paneFiles').hidden = name !== 'files';
+  $('paneOutline').hidden = name !== 'outline';
+  $('paneVersions').hidden = name !== 'versions';
+  if (name === 'outline' && !$('outline').childElementCount) indexOutline();
+  if (name === 'versions') renderVersions();
 }
 
 function showPlaceholder(title, body) {
@@ -349,6 +389,7 @@ function showReview(hint = '审阅页面 · Ctrl+R 可以重扫', bad = false) {
   p.onload = () => indexOutline();
   p.srcdoc = state.review;
   renderTree();
+  if (state.versions && !$('paneVersions').hidden) renderVersions();
   setHint(hint, bad);
 }
 
@@ -364,6 +405,8 @@ async function buildReview() {
     if (seq !== state.opSeq) return;
     state.scanning = false;
     state.review = r.html;
+    state.versions = parsePayload(r.html);
+    state.restore = null;
     showReview('审阅页面已生成 · Ctrl+R 可以重扫');
   } catch (e) {
     if (seq !== state.opSeq) return;
@@ -408,6 +451,119 @@ function indexOutline() {
   }
 }
 
+// ---------------------------------------------------------------- versions
+
+function previewRel(rel) {
+  if (!isTextRel(rel)) {
+    setHint(rel + ' · 这类文件不能按文本预览', true);
+    return;
+  }
+  openFile({ path: joinRoot(rel), name: String(rel).split(/[\\/]/).pop() });
+}
+
+function restoreCommand(ms, v) {
+  const q = s => "'" + String(s).replace(/'/g, "''") + "'";
+  const curr = joinRoot(ms.curr_rel);
+  const old = joinRoot(v.rel_path);
+  return `Copy-Item -LiteralPath ${q(curr)} -Destination ${q(curr + '.before-restore.bak')}; Copy-Item -LiteralPath ${q(old)} -Destination ${q(curr)} -Force`;
+}
+
+function renderVersions() {
+  const box = $('versions');
+  box.textContent = '';
+  const data = state.versions;
+  if (!data) {
+    $('versionsCount').textContent = '';
+    box.append(el('div', 'empty-tree', '生成审阅后，这里会列出各版稿件和历代脉络。'));
+    return;
+  }
+  const manuscripts = data.manuscripts || [];
+  const timeline = data.timeline || [];
+  const archives = data.archives || [];
+  $('versionsCount').textContent = manuscripts.reduce((n, ms) => n + (ms.all_versions || []).length, 0) + ' 版';
+
+  if (state.restore) {
+    const card = el('div', 'restore-card');
+    card.append(el('div', 'restore-title', '恢复：' + state.restore.label));
+    card.append(el('p', '', '应用不会改项目文件。复制命令后自己在终端执行：先把当前稿备份成 .bak，再用所选版本覆盖当前稿。'));
+    card.append(el('pre', 'restore-cmd', state.restore.command));
+    const bar = el('div', 'restore-bar');
+    const copy = el('button', 'primary', '复制命令');
+    copy.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(state.restore.command);
+        copy.textContent = '已复制';
+      } catch {
+        copy.textContent = '复制失败';
+      }
+    };
+    const close = el('button', 'ghost', '关闭');
+    close.onclick = () => { state.restore = null; renderVersions(); };
+    bar.append(copy, close);
+    card.append(bar);
+    box.append(card);
+  }
+
+  for (const ms of manuscripts) {
+    const group = el('div', 'ver-group');
+    group.append(el('div', 'ver-head', (ms.label || ms.lang || '稿件') + ' · 当前 ' + (ms.curr_name || ms.curr_rel || '')));
+    for (const v of ms.all_versions || []) {
+      const row = el('div', 'row ver' + (v.is_current ? ' cur' : ''));
+      row.append(el('span', 'ver-tag', v.version_label || v.name || ''));
+      row.append(el('span', 'name', v.title || v.display_label || v.name || ''));
+      row.title = v.rel_path || '';
+      if (v.is_current) {
+        row.append(el('span', 'badge', '当前'));
+      } else {
+        const btn = el('button', 'ghost ver-restore', '恢复…');
+        btn.title = '生成恢复命令（不直接改项目文件）';
+        btn.onclick = e => {
+          e.stopPropagation();
+          state.restore = {
+            label: (v.version_label || v.name || '') + ' → ' + (ms.curr_name || ms.curr_rel || ''),
+            command: restoreCommand(ms, v),
+          };
+          renderVersions();
+          setHint('已生成恢复命令：复制后自行在终端执行，应用不会写项目文件');
+        };
+        row.append(btn);
+      }
+      row.onclick = () => previewRel(v.rel_path);
+      group.append(row);
+    }
+    box.append(group);
+  }
+
+  if (timeline.length) {
+    const group = el('div', 'ver-group');
+    group.append(el('div', 'ver-head', '历代脉络'));
+    for (const t of timeline) {
+      const row = el('div', 'row ver');
+      row.append(el('span', 'ver-tag', t.version || ''));
+      row.append(el('span', 'name', (t.date ? t.date + ' · ' : '') + (t.title || t.summary || '')));
+      row.title = [t.summary, t.comparison && t.comparison.pair_label].filter(Boolean).join(' · ');
+      const to = t.comparison && t.comparison.to_rel;
+      if (to) row.onclick = () => previewRel(to);
+      group.append(row);
+    }
+    box.append(group);
+  }
+
+  if (archives.length) {
+    const group = el('div', 'ver-group');
+    group.append(el('div', 'ver-head', '归档建议（应用不动这些文件）'));
+    for (const a of archives) {
+      const row = el('div', 'row ver');
+      row.append(el('span', 'name', a.rel_path || a.name || ''));
+      row.append(el('span', 'size', [a.category, a.size].filter(Boolean).join(' · ')));
+      row.title = a.rel_path || '';
+      if (isTextRel(a.rel_path || a.name || '')) row.onclick = () => previewRel(a.rel_path || a.name);
+      group.append(row);
+    }
+    box.append(group);
+  }
+}
+
 // ---------------------------------------------------------------- agent
 
 async function refreshAgents() {
@@ -417,15 +573,20 @@ async function refreshAgents() {
     const sel = $('agent');
     sel.textContent = '';
     for (const a of s.agents) {
-      const o = el('option', '', a.name + (a.available ? '' : '（未安装）'));
+      const miss = (a.missing && a.missing.length) ? a.missing.join('、') : '';
+      const o = el('option', '', a.name + (a.available ? '' : '（缺 ' + (miss || '命令') + '）'));
       o.value = a.name;
       o.disabled = !a.available;
       if (a.name === s.selected) o.selected = true;
       sel.append(o);
     }
     const chosen = s.agents.find(a => a.name === s.selected);
+    sel.title = chosen ? chosen.command + (chosen.note ? ' · ' + chosen.note : '') : '';
     $('agentDot').className = 'dot ' + (chosen && chosen.available ? (s.session ? 'ok' : '') : 'bad');
-    $('agentState').textContent = s.session ? '会话已建立' : chosen && chosen.available ? '点发送时连接' : '缺命令行工具';
+    const miss = chosen && chosen.missing && chosen.missing.length ? chosen.missing.join('、') : '';
+    $('agentState').textContent = s.session ? '会话已建立'
+      : chosen && chosen.available ? (chosen.note || '点发送时连接')
+      : '缺 ' + (miss || '命令行工具');
   } catch {
     $('agentState').textContent = '检查失败';
     $('agentDot').className = 'dot bad';
@@ -484,6 +645,39 @@ async function sendAsk() {
   state.asking = false;
   refreshAgents();
   render();
+}
+
+function fillComposer(markdown, count) {
+  if (!count) {
+    setHint('没有待处理批注：先在审阅页划词或整段写批注', true);
+    return;
+  }
+  const ask = $('ask');
+  ask.value = markdown;
+  ask.focus();
+  ask.scrollTop = 0;
+  state.hint = `已把 ${count} 条待处理批注放进对话框，检查后点发送`;
+  state.hintBad = false;
+  render();
+}
+
+// Pulls the pending annotations out of the review page (same-origin iframe) and
+// puts them in the composer; the reader still decides when to send.
+function handoff() {
+  const frame = $('preview');
+  let data = null;
+  try {
+    data = frame.contentWindow && frame.contentWindow.__spv ? frame.contentWindow.__spv.handoff() : null;
+  } catch {}
+  if (!data) {
+    setHint('审阅页还没准备好，稍等或重新生成', true);
+    return;
+  }
+  if (!data.count) {
+    setHint(data.total ? '待处理批注为 0：已应用的批注会跳过' : '还没有批注：先在审阅页划词或整段写批注', true);
+    return;
+  }
+  fillComposer(data.markdown, data.count);
 }
 
 async function cancelAll() {
@@ -545,18 +739,25 @@ $('clearChat').onclick = () => {
   if (state.asking) return;
   resetChat();
 };
+$('handoff').onclick = handoff;
+$('chipNotes').onclick = handoff;
+$('guide').onclick = () => $('guideDlg').showModal();
+$('guideClose').onclick = () => $('guideDlg').close();
 for (const tab of document.querySelectorAll('.tab')) {
-  tab.onclick = () => {
-    for (const t of document.querySelectorAll('.tab')) {
-      const on = t === tab;
-      t.classList.toggle('on', on);
-      t.setAttribute('aria-selected', on ? 'true' : 'false');
-    }
-    $('paneFiles').hidden = tab.dataset.pane !== 'files';
-    $('paneOutline').hidden = tab.dataset.pane !== 'outline';
-    if (tab.dataset.pane === 'outline' && !$('outline').childElementCount) indexOutline();
-  };
+  tab.onclick = () => { if (!tab.disabled) selectPane(tab.dataset.pane); };
 }
+window.addEventListener('message', ev => {
+  const frame = $('preview');
+  if (!frame.contentWindow || ev.source !== frame.contentWindow) return;
+  const m = ev.data;
+  if (!m || m.source !== 'spv') return;
+  if (m.type === 'comments') {
+    state.notes = { pending: m.pending || 0, total: m.total || 0 };
+    render();
+  } else if (m.type === 'handoff') {
+    fillComposer(m.markdown, m.count);
+  }
+});
 $('agent').onchange = async e => {
   await invoke('select_agent', { name: e.target.value });
   refreshAgents();
@@ -569,7 +770,7 @@ $('ask').onkeydown = e => {
     sendAsk();
   }
 };
-for (const chip of document.querySelectorAll('.chip')) {
+for (const chip of document.querySelectorAll('.chip[data-fill]')) {
   chip.onclick = () => {
     const ask = $('ask');
     const fill = chip.dataset.fill;
@@ -611,11 +812,24 @@ getCurrentWebview().onDragDropEvent(event => {
     .catch(e => setHint(errText(e), true)), 0);
 });
 
+const GUIDE_KEY = 'ppv_guide_seen_v1';
+
 async function boot() {
   render();
   refreshAgents();
   const initial = await invoke('initial_folder').catch(() => null);
   if (initial) resetProject(initial);
+  // Wait a beat so the window is shown and focused; a modal opened while the
+  // window is still being placed can be dismissed by the activation change.
+  try {
+    if (!localStorage.getItem(GUIDE_KEY)) {
+      setTimeout(() => {
+        if (localStorage.getItem(GUIDE_KEY)) return;
+        $('guideDlg').showModal();
+        localStorage.setItem(GUIDE_KEY, '1');
+      }, 600);
+    }
+  } catch {}
 }
 
 boot();

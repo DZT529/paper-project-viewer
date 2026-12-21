@@ -264,6 +264,11 @@ fn main() {
         ])
         .setup(|app| {
             project::clean_staging();
+            // The config asks for a maximized window, but Windows sometimes hands it
+            // over minimized when launched from a shortcut; asking again is harmless.
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.maximize();
+            }
             if let Some(arg) = std::env::args().nth(1) {
                 // A folder passed on the command line wins; anything that isn't one is
                 // a webview/Chromium switch and must not stop the window from showing.

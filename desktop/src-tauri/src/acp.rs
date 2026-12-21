@@ -21,19 +21,74 @@ const PROTOCOL_VERSION: u64 = 1;
 const INIT_TIMEOUT: Duration = Duration::from_secs(120);
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Short name -> command line. The Claude adapter was renamed from
-/// `claude-code-acp` to `claude-agent-acp`; Codex's is published by the ACP org.
-pub const PRESETS: &[(&str, &[&str])] = &[
-    ("claude-code", &["npx", "-y", "@zed-industries/claude-agent-acp"]),
-    ("codex", &["npx", "-y", "@agentclientprotocol/codex-acp"]),
-    ("gemini", &["gemini", "--acp"]),
+pub struct Preset {
+    name: &'static str,
+    /// Command line. The Claude adapter was renamed from `claude-code-acp` to
+    /// `claude-agent-acp`; Codex's is published by the ACP org.
+    argv: &'static [&'static str],
+    /// Binaries that must exist on PATH: the command itself, plus whatever an
+    /// adapter spawns underneath (the Claude adapter runs the local `claude` CLI).
+    needs: &'static [&'static str],
+    /// One line shown next to the agent name in the picker.
+    note: &'static str,
+}
+
+/// `baocode` is not a separate ACP server: BaoCode's own agent sits on Claude
+/// Code, so it runs the same adapter and `claude` CLI as `claude-code`.
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        name: "claude-code",
+        argv: &["npx", "-y", "@zed-industries/claude-agent-acp"],
+        needs: &["npx", "claude"],
+        note: "Claude Code ACP 适配器",
+    },
+    Preset {
+        name: "baocode",
+        argv: &["npx", "-y", "@zed-industries/claude-agent-acp"],
+        needs: &["npx", "claude"],
+        note: "同 claude-code，底层走 Claude Code",
+    },
+    Preset {
+        name: "opencode",
+        argv: &["opencode", "acp"],
+        needs: &["opencode"],
+        note: "opencode 自带 ACP",
+    },
+    Preset {
+        name: "codex",
+        argv: &["npx", "-y", "@agentclientprotocol/codex-acp"],
+        needs: &["npx"],
+        note: "Codex ACP 适配器",
+    },
+    Preset {
+        name: "gemini",
+        argv: &["gemini", "--acp"],
+        needs: &["gemini"],
+        note: "Gemini CLI 自带",
+    },
 ];
+
+fn missing_for(preset: &Preset) -> Vec<&'static str> {
+    preset.needs.iter().copied().filter(|bin| which(bin).is_none()).collect()
+}
+
+fn install_hint(bin: &str) -> &'static str {
+    match bin {
+        "npx" => "先装 Node.js",
+        "claude" => "先装 Claude Code CLI 并登录",
+        "opencode" => "先装 opencode CLI",
+        "gemini" => "先装 Gemini CLI",
+        _ => "先装对应 CLI",
+    }
+}
 
 #[derive(Serialize)]
 pub struct AgentInfo {
     name: &'static str,
     command: String,
     available: bool,
+    note: &'static str,
+    missing: Vec<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -93,7 +148,7 @@ impl Default for Agent {
     fn default() -> Self {
         Agent {
             root: Arc::new(Mutex::new(None)),
-            selected: Arc::new(Mutex::new(PRESETS[0].0.to_string())),
+            selected: Arc::new(Mutex::new(PRESETS[0].name.to_string())),
             running: Arc::new(Mutex::new(None)),
         }
     }
@@ -119,7 +174,7 @@ impl Agent {
     }
 
     pub fn select(&self, name: &str) {
-        if !PRESETS.iter().any(|(preset, _)| *preset == name) {
+        if !PRESETS.iter().any(|preset| preset.name == name) {
             return;
         }
         *self.selected.lock().expect("selected lock") = name.to_string();
@@ -131,10 +186,15 @@ impl Agent {
         Status {
             agents: PRESETS
                 .iter()
-                .map(|(name, argv)| AgentInfo {
-                    name,
-                    command: argv.join(" "),
-                    available: which(argv[0]).is_some(),
+                .map(|preset| {
+                    let missing = missing_for(preset);
+                    AgentInfo {
+                        name: preset.name,
+                        command: preset.argv.join(" "),
+                        available: missing.is_empty(),
+                        note: preset.note,
+                        missing,
+                    }
                 })
                 .collect(),
             selected: self.selected.lock().expect("selected lock").clone(),
@@ -231,11 +291,17 @@ impl Agent {
         self.stop();
 
         let name = self.selected.lock().expect("selected lock").clone();
-        let (_, argv) = PRESETS
+        let preset = PRESETS
             .iter()
-            .find(|(preset, _)| *preset == name.as_str())
+            .find(|preset| preset.name == name.as_str())
             .ok_or_else(|| format!("未知 agent: {name}"))?;
-        let binary = which(argv[0]).ok_or_else(|| format!("未安装 {}：先装 Node.js 及对应 CLI", argv[0]))?;
+        let missing = missing_for(preset);
+        if !missing.is_empty() {
+            let detail: Vec<String> = missing.iter().map(|bin| format!("{bin}（{}）", install_hint(bin))).collect();
+            return Err(format!("缺少 {}：先装好再试", detail.join("、")));
+        }
+        let argv = preset.argv;
+        let binary = which(argv[0]).ok_or_else(|| format!("找不到 {}：{}", argv[0], install_hint(argv[0])))?;
         let root = self
             .root
             .lock()
@@ -283,7 +349,7 @@ impl Agent {
         let created = started.and_then(|_| {
             running.send(json!({
                 "jsonrpc": "2.0", "id": "new", "method": "session/new",
-                "params": {"cwd": root.display().to_string(), "mcpServers": []}
+                "params": {"cwd": crate::project::display(&root), "mcpServers": []}
             }));
             wait(&self.root, &mut running, "new", INIT_TIMEOUT)
                 .and_then(|value| value["sessionId"].as_str().map(str::to_string).ok_or_else(|| "agent 没有返回 sessionId".to_string()))

@@ -2515,6 +2515,7 @@
         <button type="button" class="btn-text-danger" id="btn-clear-cmts">清空批注</button>
       </div>
       <button type="button" class="btn-primary" id="btn-copy-md">复制给 Agent</button>
+      <button type="button" class="btn-primary" id="btn-send-agent" hidden>交给右侧 Agent</button>
     </div>
   </dialog>
 
@@ -3799,10 +3800,28 @@
         document.body.removeChild(ta);
       }
 
+      function pendingExportCount() {
+        var results = DATA.comment_results || {};
+        return state.comments.filter(function (c) {
+          if (!commentMatchesCurrentProject(c)) return false;
+          var r = results[c.comment_id];
+          return !r || r.resolution === "partial";
+        }).length;
+      }
+
+      // The standalone page ignores this; inside the desktop shell the parent
+      // listens so its "批注交给 Agent" button and badge stay in step with the page.
+      function notifyShell(type, extra) {
+        if (window.parent === window) return;
+        var msg = Object.assign({ source: "spv", type: type }, extra || {});
+        try { window.parent.postMessage(msg, "*"); } catch (e) {}
+      }
+
       function updateCommentCount() {
         var el = document.getElementById("cnt-cmt");
         el.textContent = String(state.comments.length);
         el.classList.toggle("has-items", state.comments.length > 0);
+        notifyShell("comments", { pending: pendingExportCount(), total: state.comments.length });
       }
 
       function initTopbar() {
@@ -5418,6 +5437,7 @@
         if (viewName === "figures") renderFiguresView();
         else if (viewName === "timeline") renderTimelineView();
         else if (viewName === "files") renderFilesView();
+        notifyShell("view", { view: viewName });
       }
 
       function openParagraphDraft(secId, paraIdx, quote, prefix, suffix, charStart, charEnd) {
@@ -6565,6 +6585,13 @@
           return;
         }
 
+        if (t.id === "btn-send-agent") {
+          var hand = window.__spv ? window.__spv.handoff() : null;
+          if (hand) notifyShell("handoff", { markdown: hand.markdown, count: hand.count, total: hand.total });
+          document.getElementById("export-dlg").close();
+          return;
+        }
+
         if (t.id === "btn-download-json" || t.id === "backup-reminder" || t.id === "backup-all") {
           var backup = t.id !== "btn-download-json";
           var blob = new Blob([buildExportJson(backup)], { type: "application/json;charset=utf-8" });
@@ -6906,6 +6933,21 @@
         }, { passive: true });
       }
 
+      // Hooks the desktop shell calls directly (same-origin iframe), plus the
+      // "交给右侧 Agent" button that only makes sense when embedded.
+      window.__spv = {
+        handoff: function () {
+          var list = getExportableComments();
+          return { markdown: buildAgentMarkdown(), count: list.length, total: state.comments.length };
+        },
+        showView: function (name) { switchView(name); },
+        view: function () { return state.view; }
+      };
+      if (window.parent !== window) {
+        var sendAgentBtn = document.getElementById("btn-send-agent");
+        if (sendAgentBtn) sendAgentBtn.hidden = false;
+      }
+
       // Boot
       initTopbar();
       var initMs = currentMs();
@@ -6927,6 +6969,8 @@
         loadLiveComments().finally(restoreDrafts);
         startLivePolling();
       } else restoreDrafts();
+      notifyShell("view", { view: state.view });
+      notifyShell("comments", { pending: pendingExportCount(), total: state.comments.length });
     })();
   </script>
 </body>

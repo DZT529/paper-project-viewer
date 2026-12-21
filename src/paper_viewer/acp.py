@@ -35,8 +35,20 @@ INTERNAL_ERROR = -32603
 # gone); Codex's adapter is @agentclientprotocol/codex-acp, not a Zed package.
 PRESETS = {
     "claude-code": ["npx", "-y", "@zed-industries/claude-agent-acp"],
+    "baocode": ["npx", "-y", "@zed-industries/claude-agent-acp"],
+    "opencode": ["opencode", "acp"],
     "codex": ["npx", "-y", "@agentclientprotocol/codex-acp"],
     "gemini": ["gemini", "--acp"],
+}
+
+# Binaries each preset needs on PATH: the command itself plus what an adapter
+# spawns underneath (the Claude adapter runs the local `claude` CLI).
+NEEDS = {
+    "claude-code": ["npx", "claude"],
+    "baocode": ["npx", "claude"],
+    "opencode": ["opencode"],
+    "codex": ["npx"],
+    "gemini": ["gemini"],
 }
 
 
@@ -78,11 +90,18 @@ class AgentPanel:
         return self.status()
 
     def status(self) -> dict:
+        agents = []
+        for name, argv in PRESETS.items():
+            needs = NEEDS.get(name, argv[:1])
+            missing = [bin for bin in needs if shutil.which(bin) is None]
+            agents.append({
+                "name": name,
+                "command": " ".join(argv),
+                "available": not missing,
+                "missing": missing,
+            })
         return {
-            "agents": [
-                {"name": name, "command": " ".join(argv), "available": shutil.which(argv[0]) is not None}
-                for name, argv in PRESETS.items()
-            ],
+            "agents": agents,
             "selected": self.selected,
             "session": self._session is not None,
             "busy": self._busy,

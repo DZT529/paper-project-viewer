@@ -31,7 +31,9 @@ Windows 用 Edge WebView2 渲染，随 Win11 或已装 Edge 的 Win10 自带。�
 
 | 名称 | 命令 | 前提 |
 |---|---|---|
-| `claude-code` | `npx -y @zed-industries/claude-agent-acp` | Node.js、已登录 Claude Code |
+| `claude-code` | `npx -y @zed-industries/claude-agent-acp` | Node.js、`claude` CLI 已登录 |
+| `baocode` | `npx -y @zed-industries/claude-agent-acp` | 同 `claude-code`：BaoCode 底层走 Claude Code，没有独立的 ACP 服务 |
+| `opencode` | `opencode acp` | 已装 opencode CLI（自带 ACP） |
 | `codex` | `npx -y @agentclientprotocol/codex-acp` | Node.js、已登录 Codex |
 | `gemini` | `gemini --acp` | 已装 Gemini CLI |
 
@@ -58,7 +60,9 @@ pyinstaller --windowed --onedir --name ScientificProjectViewer ^
 生成审阅页面并写入临时目录（样例项目 792 KB）、`py -m paper_viewer DIR` 直接打开目录、
 `py -m paper_viewer.selftest DIR` 端到端自检。
 
-未验证：接真实 agent 跑完整一轮。本机 `claude-agent-acp` 返回
-`Authentication required`（无独立 Anthropic 登录），`codex-acp` 返回
-`CODEX_API_KEY or OPENAI_API_KEY is not set`；两者都是凭据问题，不是协议问题——
-握手、版本协商、错误回传都已实测通过。协议层用假 agent 覆盖在 `tests/test_acp.py`。
+未验证：接真实 agent 跑完整一轮。本机 `claude-agent-acp`（`claude-code` 与 `baocode` 共用）返回
+`Authentication required`（无独立 Anthropic 登录），`opencode acp` 返回
+`Forbidden: API Key 所属分组已删除`，`codex-acp` 返回
+`CODEX_API_KEY or OPENAI_API_KEY is not set`；都是凭据问题，不是协议问题——
+`claude-agent-acp` 与 `opencode acp` 的握手、版本协商、`session/new`、错误回传都已实测通过。
+协议层用假 agent 覆盖在 `tests/test_acp.py`。

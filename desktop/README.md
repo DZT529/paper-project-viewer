@@ -46,13 +46,16 @@ cargo tauri build
 
 右侧下拉切换 agent，首次用需本机有 Node.js 和对应 CLI：
 
-| 名称 | 包 | 说明 |
+| 名称 | 命令 | 前提 |
 |---|---|---|
-| `claude-code` | `@zed-industries/claude-agent-acp` | 需已登录 Claude Code |
-| `codex` | `@agentclientprotocol/codex-acp` | 需 Codex CLI 已登录 |
-| `gemini` | `gemini --acp` | Gemini CLI 自带 |
+| `claude-code` | `npx -y @zed-industries/claude-agent-acp` | Node.js、`claude` CLI 已登录 |
+| `baocode` | `npx -y @zed-industries/claude-agent-acp` | 同 `claude-code`：BaoCode 底层走 Claude Code，复用同一个 ACP 适配器 |
+| `opencode` | `opencode acp` | 已装 opencode CLI（自带 ACP 服务） |
+| `codex` | `npx -y @agentclientprotocol/codex-acp` | Node.js、Codex CLI 已登录 |
+| `gemini` | `gemini --acp` | 已装 Gemini CLI |
 
 协议 v1，一行一条 JSON。权限请求：agent 提供拒绝选项时一律拒绝，否则允许一次；`fs/write_text_file` 只接受项目根目录内的路径。
+每个预设会检查自己需要的命令（`missing` 列出缺的那个），缺命令时下拉里直接标出来并禁用，不会等到发送时才失败。
 
 ## 边界
 
