@@ -3266,11 +3266,13 @@ def serialize_summary(model: dict[str, Any]) -> dict[str, Any]:
                                        model.get("all_versions_by_lang", {}), Path(model["root"]), False,
                                        model.get("word_index"))
     return {
+        "schema": "scientific-project-viewer.summary.v1",
         "project_id": model["project_id"],
         "project_name": model["project_name"],
         "venue": model["venue"],
         "version_tag": model["version_tag"],
         "total_files": model["total_files"],
+        "diagnostics": model.get("diagnostics", {}),
         "word_index": model.get("word_index", {}),
         "has_git": model["has_git"],
         "ledger_path": history.get("ledger_path"),
@@ -3390,7 +3392,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         meta = parse_writing_metadata(root)
         _, prev, _, scores = pick_manuscripts(root, scan_directory(root), meta, args.manuscript, args.baseline)
-        index = {"project_id": compute_project_id(root), "scanned_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        index = {"schema": "scientific-project-viewer.index.v1",
+                 "project_id": compute_project_id(root), "scanned_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
                  "active": scores,
                  "baseline": {k: e.rel_path for k, e in prev.items()}, "word_index": meta["word_index"]}
         if args.since_index:
@@ -3454,6 +3457,7 @@ def main(argv: list[str] | None = None) -> int:
         summary_data = serialize_summary(model)
         if args.share:
             summary_data = {
+                "schema": summary_data["schema"],
                 "project_id": summary_data["project_id"],
                 "project_name": summary_data["project_name"],
                 "venue": summary_data["venue"],
