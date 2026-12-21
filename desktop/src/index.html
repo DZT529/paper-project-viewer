@@ -2,61 +2,85 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>Paper Project Viewer</title>
+<title>科研审阅</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
 
-<div id="bar">
-  <div id="title">科研审阅 <small>只读工作台</small></div>
-  <div id="crumbs">
-    <span class="name" id="projName">未打开项目</span>
-    <span class="path" id="projPath"></span>
-  </div>
+<header id="bar">
+  <button id="pick" class="brand" title="打开文件夹 (Ctrl+O)">
+    <span class="logo">稿</span>
+    <span id="projName">打开论文项目</span>
+  </button>
+  <nav id="steps" aria-label="进度">
+    <span class="step" id="stepOpen"><b>1</b> 打开项目</span>
+    <span class="sep">›</span>
+    <span class="step" id="stepScan"><b>2</b> 生成审阅</span>
+    <span class="sep">›</span>
+    <span class="step" id="stepAsk"><b>3</b> 交给 agent</span>
+  </nav>
   <div id="status"><span id="spinner" hidden></span><span id="statusText"></span></div>
-  <button id="pick" class="primary">打开文件夹</button>
-</div>
+  <button id="scan" class="primary" disabled title="重新扫描 (Ctrl+R)">生成审阅</button>
+</header>
 
 <div id="app">
-  <aside>
-    <header>
-      <span class="label grow">项目目录</span>
-      <button class="ghost" id="collapseAll" title="收起全部">收起</button>
-      <button class="ghost" id="refreshTree" title="重新读取">刷新</button>
-    </header>
-    <div id="list"><div class="empty-tree">点右上角“打开文件夹”，或把文件夹拖进窗口。<br>这里只读：不会改名、不会删文件。</div></div>
+  <aside id="side">
+    <div class="tabs" role="tablist">
+      <button class="tab on" data-pane="files" role="tab">文件</button>
+      <button class="tab" data-pane="outline" role="tab" id="tabOutline" disabled>目录</button>
+    </div>
+    <div class="pane" id="paneFiles">
+      <div class="pane-head">
+        <span class="grow ellipsis" id="pathCrumbs">未打开项目</span>
+        <span class="muted" id="treeMeta"></span>
+        <button class="ghost" id="refreshTree" title="重新读取">⟳</button>
+      </div>
+      <div id="list" class="scroll">
+        <div class="empty-tree">还没有打开项目。<br>点左上角，或把文件夹拖进来。<br><span class="muted">这里只读：不改名、不删文件。</span></div>
+      </div>
+    </div>
+    <div class="pane" id="paneOutline" hidden>
+      <div class="pane-head"><span class="grow">文档章节</span><span class="muted" id="outlineCount"></span></div>
+      <div id="outline" class="scroll"></div>
+    </div>
   </aside>
 
-  <section id="stage">
-    <header>
-      <button class="primary" id="scan" disabled>生成审阅页面</button>
-      <button id="stop" hidden>取消</button>
-      <span id="hint">选好文件夹后点“生成审阅页面”</span>
-    </header>
+  <main id="stage">
+    <div id="stageBar">
+      <span id="hint" class="grow ellipsis">先打开一个论文项目文件夹</span>
+      <button id="stop" class="ghost" hidden>取消</button>
+      <button id="expand" class="ghost" hidden title="展开阅读（隐藏两侧栏）">放大</button>
+    </div>
     <div id="drop">
       <div id="progress" hidden></div>
       <div id="placeholder">
         <div class="card">
-          <strong>还没有打开项目</strong>
-          选择论文项目文件夹后，这里显示版本脉络、对比和批注；点左侧文件可查看文本。
-          <div class="keys">快捷键：Ctrl+O 打开文件夹 · Ctrl+R 重新扫描 · Ctrl+Enter 发送 · Esc 取消</div>
+          <div class="big">从一个文件夹开始</div>
+          <p>选中论文项目的根目录，这里会显示版本脉络、对比和批注；点左侧文件可以看文本。</p>
+          <button class="primary" id="placeholderPick">选择文件夹</button>
+          <div class="keys">Ctrl+O 打开 · Ctrl+R 重新扫描 · Ctrl+Enter 发送 · Esc 取消</div>
         </div>
       </div>
       <iframe id="preview" hidden></iframe>
     </div>
-  </section>
+  </main>
 
   <section id="chat">
-    <header>
+    <div class="pane-head">
       <span class="dot" id="agentDot"></span>
       <select id="agent" title="本地 agent"></select>
       <button class="ghost" id="refreshAgents" title="重新检查">检查</button>
-      <span class="label grow right" id="agentState"></span>
-    </header>
-    <div id="messages">
-      <div class="msg sys">审阅完把意见写在这里，交给本地 agent 改稿。它只拿到你写的字，不会自己读历史版本。</div>
+      <span class="muted" id="agentState"></span>
+    </div>
+    <div id="messages" class="scroll">
+      <div class="msg sys">把审阅意见写在这里交给本地 agent。它只看到你写的字，不会自己读历史版本。</div>
     </div>
     <div id="composer">
+      <div class="quick">
+        <button class="chip" data-fill="按看板里待处理的批注逐条修改当前稿，先核对位置再改">按批注改稿</button>
+        <button class="chip" data-fill="对照当前稿和上一版，列出实质改动和仍缺的证据">对比上一版</button>
+        <button class="chip" data-fill="通读当前稿，指出论证跳跃、过度断言和需要补数据的地方">通读找问题</button>
+      </div>
       <textarea id="ask" placeholder="例如：按看板里待处理的批注逐条修改当前稿，先核对位置"></textarea>
       <div class="btns">
         <span class="note" id="note"></span>

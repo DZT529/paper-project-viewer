@@ -45,8 +45,8 @@ impl Loaded {
             name: root
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.display().to_string()),
-            root: root.display().to_string(),
+                .unwrap_or_else(|| project::display(&root)),
+            root: project::display(&root),
             children,
         }
     }
@@ -134,6 +134,14 @@ fn list_dir(path: String, state: State<'_, AppState>) -> Result<Vec<project::Ent
 fn read_text(path: String, state: State<'_, AppState>) -> Result<project::Text, String> {
     let root = require_root(&state)?;
     project::read_text(&root, &path)
+}
+
+/// Stages a copy of an image in the app's temp folder and returns its path, which
+/// the page loads through the asset protocol. The project file is only read.
+#[tauri::command]
+fn staged_copy(path: String, state: State<'_, AppState>) -> Result<String, String> {
+    let root = require_root(&state)?;
+    project::stage_copy(&root, &path)
 }
 
 #[derive(Serialize)]
@@ -232,14 +240,12 @@ async fn ask(text: String, state: State<'_, AppState>) -> Result<acp::Reply, Str
     let agent = state.agent.clone();
     let aborted = state.aborted.clone();
     let text = trimmed.to_string();
-    let result = tauri::async_runtime::spawn_blocking(move || agent.send(&text))
-        .await
-        .map_err(|e| e.to_string())?;
+    let joined = tauri::async_runtime::spawn_blocking(move || agent.send(&text)).await;
     release(&state, "ask");
     if aborted.load(Ordering::SeqCst) {
         return Err("已取消".into());
     }
-    Ok(result)
+    Ok(joined.map_err(|e| e.to_string())?)
 }
 
 fn main() {
@@ -260,6 +266,7 @@ fn main() {
             load_folder,
             list_dir,
             read_text,
+            staged_copy,
             open_document,
             build_review,
             pick_folder,

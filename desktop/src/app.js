@@ -3,17 +3,23 @@ const { getCurrentWebview } = window.__TAURI__.webview;
 const { WebviewWindow } = window.__TAURI__.webviewWindow;
 const $ = id => document.getElementById(id);
 
-// One place for the window state. The page renders from these fields only, so a
-// slow reply cannot leave the controls half-updated: every change calls render().
+// The window has one state object, and every change runs through render(). Nothing
+// is toggled from the event handler directly, so a slow reply cannot leave a button
+// in the state the old one asked for.
 const state = {
-  root: null,        // chosen project root, as the backend canonicalised it
+  root: null,        // project root, canonicalised by the backend
   name: '',
-  tree: [],          // [{item, depth, open, kids, error}]
-  selected: null,    // path of the file shown in the middle
+  tree: [],          // [{item, open, kids, loading, error}]
+  selected: null,    // path highlighted in the tree
+  view: 'empty',     // 'empty' | 'scanning' | 'review' | 'text' | 'image'
+  review: null,      // last generated review page, kept so you can come back to it
+  wide: false,       // review page fills the window
   scanning: false,
   asking: false,
   hint: '',
   hintBad: false,
+  agents: { list: [], selected: '', session: false },
+  opSeq: 0,          // bumps on cancel/reset so a late reply is ignored
 };
 
 const el = (tag, cls, text) => {
@@ -24,7 +30,13 @@ const el = (tag, cls, text) => {
 };
 
 const DOC_SUFFIXES = ['doc', 'docx', 'docm', 'pdf', 'xls', 'xlsx', 'ppt', 'pptx'];
+const IMAGE_SUFFIXES = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'];
 const isDoc = item => !item.dir && DOC_SUFFIXES.includes(item.suffix.slice(1));
+const isImage = item => !item.dir && IMAGE_SUFFIXES.includes(item.suffix.slice(1));
+
+// A file in the app's temp folder is served through the asset protocol; a project
+// path is not, so staged copies are the only files the preview loads by URL.
+const assetUrl = path => 'http://asset.localhost/' + encodeURIComponent(path);
 
 // A PDF is drawn by the WebView's own reader, which a page may not embed. One
 // separate window holds it, replaced on every open so the file is never stale.
@@ -33,26 +45,28 @@ window.__pdf_open = async (name, staged) => {
   try {
     const existing = await WebviewWindow.getByLabel(label);
     if (existing) await existing.destroy();
-    // The staged copy sits in the app's temp folder, which the asset protocol maps
-    // to this host; the capability file allows that host for the `pdf` window.
-    const url = 'http://asset.localhost/' + encodeURIComponent(staged);
-    const win = new WebviewWindow(label, { url, title: name, width: 1100, height: 900 });
-    win.once('tauri://error', e => setHint('无法打开 ' + name + '：' + e.payload, true));
-    // Only the window that fails to come up reports its own error.
-    await new Promise(resolve => {
-      const done = () => resolve();
-      win.once('tauri://created', done);
-      win.once('tauri://error', done);
-      setTimeout(done, 4000);
+    const win = new WebviewWindow(label, {
+      url: assetUrl(staged), title: name, width: 1100, height: 900,
     });
-    win.once('tauri://error', e => setHint('打开窗口出错：' + e.payload, true));
+    return await new Promise(resolve => {
+      win.once('tauri://created', () => resolve(true));
+      win.once('tauri://error', e => {
+        setHint('无法打开 ' + name + '：' + (e.payload ?? e), true);
+        resolve(false);
+      });
+      setTimeout(() => resolve(true), 4000);
+    });
   } catch (e) {
     setHint('无法打开 ' + name + '：' + e, true);
+    return false;
   }
 };
 
-// Text preview: plain monospace, styled inside the injected document.
-const RAW_DOC = '<!DOCTYPE html><style>body{font:13px/1.6 Consolas,monospace;white-space:pre-wrap;padding:16px;margin:0}</style><body></body>';
+const IMAGE_DOC = '<!DOCTYPE html><style>html,body{height:100%;margin:0}body{display:grid;place-items:center;background:#F5F7FA}img{max-width:100%;max-height:100%;object-fit:contain}</style><body></body>';
+
+// Text preview lives in the injected document, styled there: one message for the
+// whole file, no inline style on this page for CSP to refuse.
+const RAW_DOC = '<!DOCTYPE html><style>body{font:13px/1.65 "Consolas",monospace;white-space:pre-wrap;padding:18px 22px;margin:0;color:#1B2430;line-height:1.65}</style><body></body>';
 
 const fmt = size => {
   if (size == null) return '';
@@ -63,7 +77,7 @@ const fmt = size => {
 
 const errText = e => typeof e === 'string' ? e : JSON.stringify(e);
 
-// ---------------------------------------------------------------- rendering
+// ---------------------------------------------------------------- render
 
 function setHint(text, bad = false) {
   state.hint = text;
@@ -72,28 +86,55 @@ function setHint(text, bad = false) {
 }
 
 function render() {
-  $('projName').textContent = state.root ? state.name : '未打开项目';
-  $('projPath').textContent = state.root ?? '';
-  $('projPath').title = state.root ?? '';
-
+  const opened = !!state.root;
+  const hasReview = !!state.review;
+  const showingReview = state.view === 'review';
   const busy = state.scanning || state.asking;
-  $('scan').disabled = !state.root || busy;
-  $('scan').textContent = state.scanning ? '扫描中…' : '生成审阅页面';
+
+  $('projName').textContent = opened ? state.name : '打开论文项目';
+  $('pathCrumbs').textContent = opened ? state.root : '未打开项目';
+  $('pathCrumbs').title = opened ? state.root : '';
+  $('treeMeta').textContent = opened ? `${state.tree.length} 项` : '';
+
+  // The three steps read as a path, not as decoration: the current one is lit, and
+  // finished ones keep a green number so you can see how far you are.
+  const step = !opened ? 1 : !hasReview ? 2 : 3;
+  for (const [id, n] of [['stepOpen', 1], ['stepScan', 2], ['stepAsk', 3]]) {
+    const node = $(id);
+    node.classList.toggle('on', n === step);
+    node.classList.toggle('done', n < step);
+  }
+
+  $('scan').disabled = !opened || busy;
+  $('scan').textContent = state.scanning ? '扫描中…'
+    : !hasReview ? '生成审阅'
+    : showingReview ? '重新生成' : '回到审阅';
+  $('scan').title = hasReview ? '重新扫描 (Ctrl+R)' : '生成审阅页面';
+
   $('stop').hidden = !busy;
+  $('expand').hidden = !showingReview || busy;
+  $('expand').textContent = state.wide ? '还原' : '放大';
+  document.body.classList.toggle('wide', state.wide && showingReview);
   $('spinner').hidden = !busy;
-  $('statusText').textContent = state.scanning ? '正在扫描项目' : state.asking ? 'agent 正在工作' : '';
+  $('statusText').textContent = state.scanning ? '正在扫描项目' : state.asking ? 'agent 工作中' : '';
   $('progress').hidden = !busy;
 
   $('hint').textContent = state.hint;
-  $('hint').classList.toggle('bad', state.hintBad);
+  $('stageBar').classList.toggle('bad', state.hintBad);
   $('hint').title = state.hint;
 
-  $('send').disabled = state.asking || !state.root || !$('ask').value.trim();
+  $('refreshTree').disabled = !opened || busy;
+  $('placeholderPick').hidden = opened;
+
+  const sendable = opened && !state.asking && $('ask').value.trim().length > 0;
+  $('send').disabled = !sendable;
   $('cancelAsk').hidden = !state.asking;
   $('note').textContent = state.asking
-    ? 'agent 工作中，可点“停止”'
-    : state.root ? '' : '先打开项目文件夹';
-  $('pick').disabled = false;
+    ? 'agent 工作中，点“停止”可中止'
+    : !opened ? '先打开项目文件夹'
+    : !hasReview ? '还没生成审阅页面，agent 也能直接用'
+    : '';
+  for (const chip of document.querySelectorAll('.chip')) chip.disabled = !opened || state.asking;
 }
 
 // ---------------------------------------------------------------- tree
@@ -112,22 +153,20 @@ function renderTree() {
   if (!state.tree.length) {
     box.append(el('div', 'empty-tree', state.root
       ? '这个文件夹里没有可显示的子项。'
-      : '点右上角“打开文件夹”，或把文件夹拖进窗口。'));
+      : '还没有打开项目。'));
     return;
   }
   for (const { node, depth } of flatten(state.tree)) {
-    const row = el('div', 'row' + (node.item.dir ? ' dir' : '') + (node.error ? ' err' : '') + (node.loading ? ' skeleton' : ''));
+    const item = node.item;
+    const row = el('div', 'row' + (item.dir ? ' dir' : '') + (node.error ? ' err' : '') + (node.loading ? ' loading' : ''));
     row.classList.add('d' + Math.min(depth, 12));
-    row.title = node.item.path;
-    if (state.selected && state.selected === node.item.path) row.classList.add('sel');
-    row.append(el('span', 'caret', node.item.dir ? (node.loading ? '…' : node.open ? '▾' : '▸') : ''));
-    row.append(el('span', 'name', node.item.name));
-    // Word, PDF and slides have no text to show; a ↪ says they open in their own
-    // program, so the click does not look like it failed.
-    const asDoc = isDoc(node.item);
-    if (asDoc) row.append(el('span', 'open-in', '↪'));
-    if (!node.item.dir) row.append(el('span', 'size', fmt(node.item.size)));
-    row.onclick = () => node.item.dir ? toggle(node) : asDoc ? openDocument(node.item) : openFile(node.item);
+    row.title = item.path;
+    if (state.selected === item.path) row.classList.add('sel');
+    row.append(el('span', 'caret', item.dir ? (node.loading ? '·' : node.open ? '▾' : '▸') : ''));
+    row.append(el('span', 'name', item.name));
+    if (isDoc(item)) row.append(el('span', 'open-in', '↪'));
+    else if (!item.dir) row.append(el('span', 'size', fmt(item.size)));
+    row.onclick = () => item.dir ? toggle(node) : openEntry(item);
     box.append(row);
   }
 }
@@ -154,59 +193,118 @@ async function toggle(node) {
 }
 
 function resetProject(loaded) {
-  // A new project closes any scan and clears the middle pane: keeping the old page
-  // under a new folder name would be worse than showing nothing.
-  state.root = loaded.root;
-  state.name = loaded.name;
-  state.tree = loaded.children.map(item => ({ item }));
-  state.selected = null;
-  showPlaceholder('已打开 ' + loaded.name, '点“生成审阅页面”看版本脉络与对比，或点左侧文件查看文本。');
+  // Opening another project drops the old page: a review under a new folder name
+  // would read as if it belonged to that folder. Any scan or agent turn still
+  // running belongs to the old project and is cancelled.
+  state.opSeq++;
+  invoke('cancel_op').catch(() => {});
+  Object.assign(state, {
+    root: loaded.root, name: loaded.name, tree: loaded.children.map(item => ({ item })),
+    selected: null, view: 'empty', review: null, wide: false, scanning: false, asking: false,
+  });
+  showPlaceholder('已打开 ' + loaded.name, '点“生成审阅”看版本脉络与对比，或点左侧文件查看内容。');
   renderTree();
-  setHint('点“生成审阅页面”');
+  setHint('已打开项目 · 点“生成审阅”或 Ctrl+R');
 }
 
 // ---------------------------------------------------------------- middle pane
 
+// The outline belongs to the review page; when another kind of file fills the
+// middle pane the old headings would scroll a document that is no longer shown.
+function clearOutline() {
+  $('outline').textContent = '';
+  $('outlineCount').textContent = '';
+  $('tabOutline').disabled = true;
+  if (!$('paneOutline').hidden) {
+    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('on', t.dataset.pane === 'files');
+    $('paneFiles').hidden = false;
+    $('paneOutline').hidden = true;
+  }
+}
+
 function showPlaceholder(title, body) {
-  const p = $('placeholder');
-  p.hidden = false;
-  p.querySelector('.card').innerHTML = '';
-  const s = el('strong', '', title);
-  p.querySelector('.card').append(s, document.createTextNode(body));
-  $('preview').hidden = true;
-  $('preview').removeAttribute('srcdoc');
+  clearOutline();
+  const card = $('placeholder').querySelector('.card');
+  card.textContent = '';
+  card.append(el('div', 'big', title), el('p', '', body));
+  const pick = el('button', 'primary', '选择文件夹');
+  pick.id = 'placeholderPick';
+  pick.hidden = !!state.root;
+  pick.onclick = pickFolder;
+  card.append(pick, el('div', 'keys', 'Ctrl+O 打开 · Ctrl+R 重新扫描 · Ctrl+Enter 发送 · Esc 取消'));
+  $('placeholder').hidden = false;
+  const p = $('preview');
+  p.hidden = true;
+  p.onload = null;
+  p.removeAttribute('srcdoc');
+}
+
+async function openEntry(item) {
+  if (isDoc(item)) return openDocument(item);
+  if (isImage(item)) return openImage(item);
+  return openFile(item);
 }
 
 async function openFile(item) {
   try {
     const text = await invoke('read_text', { path: item.path });
     state.selected = item.path;
+    state.view = 'text';
+    state.wide = false;
+    clearOutline();
     const p = $('preview');
     $('placeholder').hidden = true;
     p.hidden = false;
-    // The preview keeps its CSS in the page so no inline style needs a CSP exception.
-    p.srcdoc = RAW_DOC;
     p.onload = () => { p.contentDocument.body.textContent = text.content; };
+    p.srcdoc = RAW_DOC;
+    renderTree();
     setHint(text.truncated
       ? `${text.name} · 只显示前 200 KB（原文件 ${fmt(text.size)}）`
       : `${text.name} · ${fmt(text.size)}`);
+  } catch (e) {
+    setHint(errText(e), true);
+  }
+}
+
+async function openImage(item) {
+  // Images are not text; stage a copy and load it through the asset protocol, so
+  // the preview stays inside the app instead of starting a photo program.
+  try {
+    const staged = await invoke('staged_copy', { path: item.path });
+    state.selected = item.path;
+    state.view = 'image';
+    state.wide = false;
+    clearOutline();
+    const p = $('preview');
+    $('placeholder').hidden = true;
+    p.hidden = false;
+    p.onload = () => {
+      const doc = p.contentDocument;
+      if (!doc) return;
+      doc.body.textContent = '';
+      const img = doc.createElement('img');
+      img.src = assetUrl(staged);
+      img.alt = item.name;
+      doc.body.append(img);
+    };
+    p.srcdoc = IMAGE_DOC;
     renderTree();
+    setHint(item.name + ' · 图片预览');
   } catch (e) {
     setHint(errText(e), true);
   }
 }
 
 async function openDocument(item) {
+  // Word, sheets, slides and PDFs open beside this window; whatever the middle pane
+  // shows (the review page, a text file) stays where it is.
   try {
     const opened = await invoke('open_document', { path: item.path });
     state.selected = item.path;
     if (opened.view) {
-      // The PDF reader queue is the browser's own, which needs the file as a proper
-      // document rather than the live page's iframe.
-      window.__pdf_open(opened.name, opened.view);
-      setHint(opened.name + ' · 已在独立窗口打开');
+      const ok = await window.__pdf_open(opened.name, opened.view);
+      if (ok) setHint(opened.name + ' · 已在独立窗口打开');
     } else {
-      showPlaceholder('已交给系统程序打开', opened.name + ' 由这台机器上对应的程序打开；本窗口保持只读。');
       setHint(opened.name + ' · 已交给系统程序打开');
     }
     renderTree();
@@ -215,26 +313,76 @@ async function openDocument(item) {
   }
 }
 
+// The review page is kept in memory after a scan, so switching to a text file and
+// back does not pay for another scan.
+function showReview(hint = '审阅页面 · Ctrl+R 可以重扫', bad = false) {
+  if (!state.review) return;
+  state.view = 'review';
+  state.selected = null;
+  state.wide = false;
+  const p = $('preview');
+  $('placeholder').hidden = true;
+  p.hidden = false;
+  p.onload = () => indexOutline();
+  p.srcdoc = state.review;
+  renderTree();
+  setHint(hint, bad);
+}
+
 async function buildReview() {
   if (!state.root || state.scanning) return;
+  const seq = ++state.opSeq;
   state.scanning = true;
   state.selected = null;
+  state.wide = false;
   setHint('正在扫描…');
-  render();
   try {
-    const page = await invoke('build_review', { preempt: true });
-    const p = $('preview');
-    $('placeholder').hidden = true;
-    p.hidden = false;
-    p.onload = null;
-    p.srcdoc = page.html;
-    setHint('已生成 · Ctrl+R 可重新扫描');
-    renderTree();
+    const r = await invoke('build_review', { preempt: true });
+    if (seq !== state.opSeq) return;
+    state.scanning = false;
+    state.review = r.html;
+    showReview('审阅页面已生成 · Ctrl+R 可以重扫');
   } catch (e) {
-    setHint('扫描失败：' + errText(e), true);
+    if (seq !== state.opSeq) return;
+    state.scanning = false;
+    if (state.review) {
+      showReview('重新扫描失败，仍在显示上一次的审阅页：' + errText(e), true);
+    } else {
+      state.view = 'empty';
+      setHint('扫描失败：' + errText(e), true);
+    }
   }
-  state.scanning = false;
-  render();
+}
+
+function outlineOf(doc) {
+  const nodes = [...doc.querySelectorAll('h1, h2, h3, .chapter, .sec')];
+  const out = [];
+  for (const n of nodes.slice(0, 200)) {
+    const label = (n.textContent || '').trim().replace(/\s+/g, ' ');
+    if (label) out.push({ label, level: Number(n.tagName.slice(1)) || 3, node: n });
+  }
+  return out;
+}
+
+// The review page already has its own chapter rail; the outline tab mirrors the
+// document's headings so a reader can jump without hunting in the page.
+function indexOutline() {
+  const doc = $('preview').contentDocument;
+  const box = $('outline');
+  box.textContent = '';
+  const heads = outlineOf(doc ?? document);
+  $('tabOutline').disabled = heads.length === 0;
+  $('outlineCount').textContent = heads.length ? heads.length + ' 节' : '';
+  if (!heads.length) {
+    box.append(el('div', 'empty-tree', '这份页面里没有识别到章节标题。'));
+    return;
+  }
+  for (const h of heads) {
+    const row = el('div', 'row d' + Math.min(Math.max(h.level - 1, 0), 2));
+    row.append(el('span', 'name', h.label));
+    row.onclick = () => h.node.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    box.append(row);
+  }
 }
 
 // ---------------------------------------------------------------- agent
@@ -242,6 +390,7 @@ async function buildReview() {
 async function refreshAgents() {
   try {
     const s = await invoke('agents');
+    state.agents = { list: s.agents, selected: s.selected, session: s.session };
     const sel = $('agent');
     sel.textContent = '';
     for (const a of s.agents) {
@@ -252,9 +401,9 @@ async function refreshAgents() {
       sel.append(o);
     }
     const chosen = s.agents.find(a => a.name === s.selected);
-    $('agentDot').className = 'dot ' + (chosen && chosen.available ? 'ok' : 'bad');
-    $('agentState').textContent = s.session ? '会话已建立' : chosen && chosen.available ? '未连接' : '缺 CLI';
-  } catch (e) {
+    $('agentDot').className = 'dot ' + (chosen && chosen.available ? (s.session ? 'ok' : '') : 'bad');
+    $('agentState').textContent = s.session ? '会话已建立' : chosen && chosen.available ? '点发送时连接' : '缺命令行工具';
+  } catch {
     $('agentState').textContent = '检查失败';
     $('agentDot').className = 'dot bad';
   }
@@ -270,33 +419,44 @@ function bubble(cls, text) {
 async function sendAsk() {
   const text = $('ask').value.trim();
   if (!text || !state.root || state.asking) return;
+  const seq = ++state.opSeq;
   $('ask').value = '';
   bubble('user', text);
   state.asking = true;
   render();
+  const pending = bubble('sys', 'agent 正在工作…');
   try {
     const r = await invoke('ask', { text });
+    pending.remove();
+    if (seq !== state.opSeq) return;
     if (r.ok) {
       const b = bubble('agent', r.text || '(没有文字回复)');
       if (r.tools && r.tools.length) {
         const box = el('div', 'tools');
-        for (const t of r.tools) box.append(el('div', '', '· ' + t));
+        box.append(el('div', 'muted', '本次用到：'));
+        for (const t of r.tools.slice(0, 12)) box.append(el('div', '', '· ' + t));
         b.append(box);
       }
     } else {
       bubble('err', '失败：' + r.error);
     }
   } catch (e) {
+    pending.remove();
+    if (seq !== state.opSeq) return;
     bubble('err', '失败：' + errText(e));
   }
   state.asking = false;
   refreshAgents();
+  render();
 }
 
 async function cancelAll() {
-  await invoke('cancel_op').catch(() => {});
+  state.opSeq++;
   state.scanning = false;
   state.asking = false;
+  if (state.view === 'scanning') state.view = state.review ? 'review' : 'empty';
+  render();
+  await invoke('cancel_op').catch(() => {});
   setHint('已取消');
   refreshAgents();
 }
@@ -313,10 +473,24 @@ async function pickFolder() {
   }
 }
 
+async function onScanClick() {
+  if (state.review && state.view !== 'review') {
+    showReview();
+    return;
+  }
+  await buildReview();
+}
+
 $('pick').onclick = pickFolder;
-$('scan').onclick = buildReview;
+$('scan').onclick = onScanClick;
 $('stop').onclick = cancelAll;
+$('cancelAsk').onclick = cancelAll;
 $('refreshAgents').onclick = refreshAgents;
+$('expand').onclick = () => {
+  // Reading mode inside the same window: side panes step aside, no other program.
+  state.wide = !state.wide;
+  render();
+};
 $('refreshTree').onclick = async () => {
   if (!state.root) return;
   try {
@@ -325,19 +499,19 @@ $('refreshTree').onclick = async () => {
     setHint(errText(e), true);
   }
 };
-$('collapseAll').onclick = () => {
-  for (const { node } of flatten(state.tree)) {
-    node.open = false;
-    node.kids = null;
-  }
-  renderTree();
-};
+for (const tab of document.querySelectorAll('.tab')) {
+  tab.onclick = () => {
+    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('on', t === tab);
+    $('paneFiles').hidden = tab.dataset.pane !== 'files';
+    $('paneOutline').hidden = tab.dataset.pane !== 'outline';
+    if (tab.dataset.pane === 'outline' && !$('outline').childElementCount) indexOutline();
+  };
+}
 $('agent').onchange = async e => {
   await invoke('select_agent', { name: e.target.value });
   refreshAgents();
 };
 $('send').onclick = sendAsk;
-$('cancelAsk').onclick = cancelAll;
 $('ask').oninput = render;
 $('ask').onkeydown = e => {
   if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
@@ -345,6 +519,13 @@ $('ask').onkeydown = e => {
     sendAsk();
   }
 };
+for (const chip of document.querySelectorAll('.chip')) {
+  chip.onclick = () => {
+    $('ask').value = chip.dataset.fill;
+    $('ask').focus();
+    render();
+  };
+}
 
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape' && (state.scanning || state.asking)) cancelAll();

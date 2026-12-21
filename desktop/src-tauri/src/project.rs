@@ -38,6 +38,18 @@ pub struct Text {
     size: u64,
 }
 
+/// Windows canonical paths carry a `\\?\` prefix; show paths the way people write them.
+pub fn display(path: &Path) -> String {
+    let s = path.display().to_string();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    s
+}
+
 fn entry(path: &Path) -> std::io::Result<Entry> {
     let meta = path.metadata()?;
     Ok(Entry {
@@ -45,7 +57,7 @@ fn entry(path: &Path) -> std::io::Result<Entry> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        path: path.display().to_string(),
+        path: display(path),
         dir: meta.is_dir(),
         size: meta.is_file().then_some(meta.len()),
         suffix: path
