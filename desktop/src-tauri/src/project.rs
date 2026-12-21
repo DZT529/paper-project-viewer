@@ -87,6 +87,42 @@ pub fn list_child(root: &Path, path: &str) -> Result<Vec<Entry>, String> {
     list(&resolve(root, path)?)
 }
 
+/// What to do with a document: open it in its own program, or show a PDF in the
+/// built-in reader (WebView2 draws PDFs itself, so no outside program is needed).
+pub enum Launch {
+    System(PathBuf),
+    InApp(PathBuf),
+}
+
+/// Copies a document into the app's own temp folder and returns that copy's path.
+/// The page needs a URL it may load, which a project path outside the app's origin
+/// is not; the copy is read from the project and never written back, and it is
+/// replaced on every open so an edited file is never shown stale.
+pub fn stage_copy(root: &Path, path: &str) -> Result<String, String> {
+    let source = resolve(root, path)?;
+    let dir = std::env::temp_dir().join("paper-project-viewer").join("open");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建临时目录: {e}"))?;
+    let name = source
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document.pdf".into());
+    let target = dir.join(name);
+    std::fs::copy(&source, &target).map_err(|e| format!("无法读取 {}: {e}", source.display()))?;
+    Ok(target.display().to_string())
+}
+
+pub fn document_to_open(root: &Path, path: &str) -> Result<Launch, String> {
+    let target = resolve(root, path)?;
+    if target.is_dir() {
+        return Err("这是一个文件夹".into());
+    }
+    let suffix = target
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    Ok(if suffix == "pdf" { Launch::InApp(target) } else { Launch::System(target) })
+}
+
 pub fn read_text(root: &Path, path: &str) -> Result<Text, String> {
     let target = resolve(root, path)?;
     let suffix = target
@@ -94,7 +130,7 @@ pub fn read_text(root: &Path, path: &str) -> Result<Text, String> {
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     if !TEXT_SUFFIXES.contains(&suffix.as_str()) {
-        return Err(format!(".{suffix} 不按文本预览"));
+        return Err(format!("{path} 不能按文本预览"));
     }
     let size = std::fs::metadata(&target).map_err(|e| format!("{path}: {e}"))?.len();
     // Read at most MAX_TEXT bytes: a large log must not be loaded whole to preview.

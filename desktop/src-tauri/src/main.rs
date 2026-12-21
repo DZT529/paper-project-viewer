@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use serde::Serialize;
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
     root: Mutex<Option<PathBuf>>,
@@ -135,6 +136,42 @@ fn read_text(path: String, state: State<'_, AppState>) -> Result<project::Text, 
     project::read_text(&root, &path)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Opened {
+    name: String,
+    /// Set when the document is shown inside the app (a staged copy of a PDF).
+    view: Option<String>,
+}
+
+/// Opens a document: Word, sheets and slides go to their own program through the
+/// Shell; a PDF is staged and returned for the built-in reader, which works even on
+/// a machine with nothing registered for PDFs.
+#[tauri::command]
+fn open_document(app: tauri::AppHandle, path: String, state: State<'_, AppState>) -> Result<Opened, String> {
+    let root = require_root(&state)?;
+    let (name, launched) = match project::document_to_open(&root, &path)? {
+        project::Launch::System(target) => (
+            target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            target,
+        ),
+        project::Launch::InApp(target) => {
+            let copy = project::stage_copy(&root, &path)?;
+            return Ok(Opened {
+                name: target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                view: Some(copy),
+            });
+        }
+    };
+    // A machine with nothing registered for this extension gets a plain message
+    // rather than a success that opened nothing.
+    app.opener()
+        .open_path(launched.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|_| format!("这台机器没有登记 .{} 的打开方式，可在资源管理器里右键“打开方式”指定一个",
+            launched.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()))?;
+    Ok(Opened { name, view: None })
+}
+
 /// Scans the project and returns the review page. Held as the `scan` operation;
 /// `preempt` replaces an earlier scan so a second click re-runs instead of waiting.
 #[tauri::command]
@@ -208,6 +245,7 @@ async fn ask(text: String, state: State<'_, AppState>) -> Result<acp::Reply, Str
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(AppState {
             root: Mutex::new(None),
             current: Mutex::new(None),
@@ -222,6 +260,7 @@ fn main() {
             load_folder,
             list_dir,
             read_text,
+            open_document,
             build_review,
             pick_folder,
             agents,

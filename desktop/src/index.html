@@ -52,6 +52,7 @@
   .row .caret { width:12px; color:var(--muted); flex:none; }
   .row .name { overflow:hidden; text-overflow:ellipsis; }
   .row.dir .name { font-weight:600; color:var(--navy); }
+  .row .open-in { color:var(--muted); font-size:11px; flex:none; }
   .row .size { margin-left:auto; color:var(--muted); font-size:11px; flex:none; padding-left:8px; }
   .row.err .name { color:var(--bad); }
   .row.skeleton { opacity:.6; }
@@ -168,6 +169,7 @@
 <script>
 const { invoke } = window.__TAURI__.core;
 const { getCurrentWebview } = window.__TAURI__.webview;
+const { WebviewWindow } = window.__TAURI__.webviewWindow;
 const $ = id => document.getElementById(id);
 
 // One place for the window state. The page renders from these fields only, so a
@@ -188,6 +190,34 @@ const el = (tag, cls, text) => {
   if (cls) n.className = cls;
   if (text != null) n.textContent = text;
   return n;
+};
+
+const DOC_SUFFIXES = ['doc', 'docx', 'docm', 'pdf', 'xls', 'xlsx', 'ppt', 'pptx'];
+const isDoc = item => !item.dir && DOC_SUFFIXES.includes(item.suffix.slice(1));
+
+// A PDF is drawn by the WebView's own reader, which a page may not embed. One
+// separate window holds it, replaced on every open so the file is never stale.
+window.__pdf_open = async (name, staged) => {
+  const label = 'pdf';
+  try {
+    const existing = await WebviewWindow.getByLabel(label);
+    if (existing) await existing.destroy();
+    // The staged copy sits in the app's temp folder, which the asset protocol maps
+    // to this host; the capability file allows that host for the `pdf` window.
+    const url = 'http://asset.localhost/' + encodeURIComponent(staged);
+    const win = new WebviewWindow(label, { url, title: name, width: 1100, height: 900 });
+    win.once('tauri://error', e => setHint('无法打开 ' + name + '：' + e.payload, true));
+    // Only the window that fails to come up reports its own error.
+    await new Promise(resolve => {
+      const done = () => resolve();
+      win.once('tauri://created', done);
+      win.once('tauri://error', done);
+      setTimeout(done, 4000);
+    });
+    win.once('tauri://error', e => setHint('打开窗口出错：' + e.payload, true));
+  } catch (e) {
+    setHint('无法打开 ' + name + '：' + e, true);
+  }
 };
 
 const RAW_DOC = '<!DOCTYPE html><style>body{font:13px/1.6 Consolas,monospace;white-space:pre-wrap;padding:16px;margin:0}</style><body></body>';
@@ -260,8 +290,12 @@ function renderTree() {
     if (state.selected && state.selected === node.item.path) row.classList.add('sel');
     row.append(el('span', 'caret', node.item.dir ? (node.loading ? '…' : node.open ? '▾' : '▸') : ''));
     row.append(el('span', 'name', node.item.name));
+    // Word, PDF and slides have no text to show; a ↪ says they open in their own
+    // program, so the click does not look like it failed.
+    const asDoc = isDoc(node.item);
+    if (asDoc) row.append(el('span', 'open-in', '↪'));
     if (!node.item.dir) row.append(el('span', 'size', fmt(node.item.size)));
-    row.onclick = () => node.item.dir ? toggle(node) : openFile(node.item);
+    row.onclick = () => node.item.dir ? toggle(node) : asDoc ? openDocument(node.item) : openFile(node.item);
     box.append(row);
   }
 }
@@ -324,6 +358,25 @@ async function openFile(item) {
     setHint(text.truncated
       ? `${text.name} · 只显示前 200 KB（原文件 ${fmt(text.size)}）`
       : `${text.name} · ${fmt(text.size)}`);
+    renderTree();
+  } catch (e) {
+    setHint(errText(e), true);
+  }
+}
+
+async function openDocument(item) {
+  try {
+    const opened = await invoke('open_document', { path: item.path });
+    state.selected = item.path;
+    if (opened.view) {
+      // The PDF reader queue is the browser's own, which needs the file as a proper
+      // document rather than the live page's iframe.
+      window.__pdf_open(opened.name, opened.view);
+      setHint(opened.name + ' · 已在独立窗口打开');
+    } else {
+      showPlaceholder('已交给系统程序打开', opened.name + ' 由这台机器上对应的程序打开；本窗口保持只读。');
+      setHint(opened.name + ' · 已交给系统程序打开');
+    }
     renderTree();
   } catch (e) {
     setHint(errText(e), true);
