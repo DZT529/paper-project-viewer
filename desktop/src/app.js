@@ -601,12 +601,27 @@ function bubble(cls, text) {
   return b;
 }
 
+// A long message (a handed-off checklist, a full report) should not push the
+// composer off screen: fold it after a few lines and let the reader open it in place.
+function fillBubble(b, text) {
+  b.append(el('div', 'body', text));
+  if (text.length > 600 || text.split('\n').length > 14) {
+    b.classList.add('long');
+    const more = el('button', 'ghost more', '展开全文');
+    more.onclick = () => {
+      const open = b.classList.toggle('open');
+      more.textContent = open ? '收起' : '展开全文';
+    };
+    b.append(more);
+  }
+}
+
 async function sendAsk() {
   const text = $('ask').value.trim();
   if (!text || !state.root || state.asking) return;
   const seq = ++state.opSeq;
   $('ask').value = '';
-  bubble('user', text);
+  fillBubble(bubble('user', ''), text);
   state.asking = true;
   render();
   const pending = bubble('sys', 'agent 正在工作…');
@@ -616,12 +631,19 @@ async function sendAsk() {
     if (seq !== state.opSeq) return;
     if (r.ok) {
       const reply = r.text || '(没有文字回复)';
-      const b = bubble('agent', reply);
+      const b = bubble('agent', '');
+      fillBubble(b, reply);
       if (r.tools && r.tools.length) {
+        const tools = [...new Set(r.tools)];
         const box = el('div', 'tools');
         box.append(el('div', 'muted', '本次用到：'));
-        for (const t of r.tools.slice(0, 12)) box.append(el('div', '', '· ' + t));
+        for (const t of tools.slice(0, 12)) box.append(el('div', '', '· ' + t));
+        if (tools.length > 12) box.append(el('div', 'muted', `… 另有 ${tools.length - 12} 项`));
         b.append(box);
+      }
+      if (r.tools && r.tools.some(t => t.startsWith('edit:'))) {
+        state.hint = 'agent 已改稿 · 点“重新生成”查看批注回执';
+        state.hintBad = false;
       }
       const copy = el('button', 'ghost copy', '复制');
       copy.onclick = async () => {
@@ -634,6 +656,7 @@ async function sendAsk() {
         setTimeout(() => { copy.textContent = '复制'; }, 1200);
       };
       b.append(copy);
+      $('messages').scrollTop = 1e9;
     } else {
       bubble('err', '失败：' + r.error);
     }

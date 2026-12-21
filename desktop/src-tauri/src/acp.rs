@@ -5,8 +5,10 @@
 //! stdout and pushes parsed messages into a channel; requests wait on that channel,
 //! answering the agent's inbound requests as they arrive.
 //!
-//! Permission requests are refused when the agent offers a reject option, and
-//! allowed once otherwise; `fs/write_text_file` is only honoured inside the root.
+//! Permission requests are allowed once for read/search/edit tool calls whose
+//! paths stay inside the project root; everything else is refused through the
+//! agent's reject option (or cancelled). `fs/write_text_file` is only honoured
+//! inside the root.
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -271,14 +273,23 @@ impl Agent {
                     _ => Reply { ok: false, text: collected, error: Some("空应答".into()), tools },
                 };
             }
-            if let Some(chunk) = message.params["update"]["content"]["text"].as_str() {
-                collected.push_str(chunk);
-            }
-            if message.method.is_none() && message.params["update"]["toolCallId"].is_string() {
-                let update = &message.params["update"];
-                let kind = update["kind"].as_str().unwrap_or("tool");
-                let title = update["title"].as_str().unwrap_or("");
-                tools.push(if title.is_empty() { kind.to_string() } else { format!("{kind}: {title}") });
+            let update = &message.params["update"];
+            match update["sessionUpdate"].as_str() {
+                // Only the assistant's visible reply belongs in the bubble; the
+                // `agent_thought_chunk` updates are its private reasoning.
+                Some("agent_message_chunk") => {
+                    if let Some(chunk) = update["content"]["text"].as_str() {
+                        collected.push_str(chunk);
+                    }
+                }
+                // A tool call is announced once, then followed by `tool_call_update`
+                // notifications; only the first carries the title we want to list.
+                Some("tool_call") => {
+                    let kind = update["kind"].as_str().unwrap_or("tool");
+                    let title = update["title"].as_str().unwrap_or("");
+                    tools.push(if title.is_empty() { kind.to_string() } else { format!("{kind}: {title}") });
+                }
+                _ => {}
             }
             answer(&self.root, running, message);
         }
@@ -393,7 +404,7 @@ fn answer(root: &Arc<Mutex<Option<PathBuf>>>, running: &mut Running, message: In
         return;
     };
     let result = match method.as_str() {
-        "session/request_permission" => Ok(permission(&message.params)),
+        "session/request_permission" => Ok(permission(root, &message.params)),
         "fs/read_text_file" => read_file(root, &message.params),
         "fs/write_text_file" => write_file(root, &message.params),
         other => Err((-32601, format!("未实现: {other}"))),
@@ -405,34 +416,56 @@ fn answer(root: &Arc<Mutex<Option<PathBuf>>>, running: &mut Running, message: In
     running.send(reply);
 }
 
-fn permission(params: &Value) -> Value {
+/// Tool kinds that only read the project, plus edits whose target stays inside it,
+/// are allowed once. Anything else (shell, deletes, moves, paths outside the root)
+/// goes back to the agent as a rejection.
+fn permission(root: &Arc<Mutex<Option<PathBuf>>>, params: &Value) -> Value {
     let options = params["options"].as_array().cloned().unwrap_or_default();
-    if options.iter().any(|o| o["kind"] == "reject_once") {
-        return json!({"outcome": {"outcome": "cancelled"}});
-    }
-    options
+    let tool = &params["toolCall"];
+    let kind = tool["kind"].as_str().unwrap_or_default();
+    let input = &tool["rawInput"];
+    let path = ["file_path", "path", "filePath"]
         .iter()
-        .find(|o| o["kind"] == "allow_once")
-        .or_else(|| options.iter().find(|o| o["kind"] == "allow_always"))
-        .map(|o| json!({"outcome": {"outcome": "selected", "optionId": o["optionId"]}}))
-        .unwrap_or_else(|| json!({"outcome": {"outcome": "cancelled"}}))
+        .find_map(|key| input[*key].as_str())
+        .map(PathBuf::from);
+    let inside = match kind {
+        "read" | "search" => path.as_ref().is_none_or(|path| resolve_inside(root, path).is_some()),
+        "edit" => path.as_ref().is_some_and(|path| resolve_inside(root, path).is_some()),
+        _ => false,
+    };
+    let pick = |kind: &str| {
+        options
+            .iter()
+            .find(|o| o["kind"] == kind)
+            .map(|o| json!({"outcome": {"outcome": "selected", "optionId": o["optionId"]}}))
+    };
+    if inside {
+        if let Some(selected) = pick("allow_once") {
+            return selected;
+        }
+    }
+    pick("reject_once").unwrap_or_else(|| json!({"outcome": {"outcome": "cancelled"}}))
 }
 
-fn resolved_inside(root: &Arc<Mutex<Option<PathBuf>>>, path: &PathBuf) -> bool {
-    let Ok(root) = root.lock().expect("root lock").clone().ok_or(()) else {
-        return false;
-    };
-    let Ok(root) = root.canonicalize() else {
-        return false;
-    };
-    path.canonicalize().is_ok_and(|target| target.starts_with(&root))
+/// Resolves `path` (relative paths are taken from the project root) and returns the
+/// real path only when it stays inside the root. A file that does not exist yet
+/// resolves through its canonical parent, so new files inside the project are accepted.
+fn resolve_inside(root: &Arc<Mutex<Option<PathBuf>>>, path: &PathBuf) -> Option<PathBuf> {
+    let root = root.lock().expect("root lock").clone()?;
+    let root = root.canonicalize().ok()?;
+    let absolute = if path.is_absolute() { path.clone() } else { root.join(path) };
+    let target = absolute.canonicalize().ok().or_else(|| {
+        let parent = absolute.parent()?.canonicalize().ok()?;
+        Some(parent.join(absolute.file_name()?))
+    })?;
+    target.starts_with(&root).then_some(target)
 }
 
 fn read_file(root: &Arc<Mutex<Option<PathBuf>>>, params: &Value) -> Result<Value, (i32, String)> {
-    let target = PathBuf::from(params["path"].as_str().unwrap_or_default());
-    if !resolved_inside(root, &target) {
-        return Err((-32002, format!("拒绝读取项目之外的路径: {}", target.display())));
-    }
+    let requested = PathBuf::from(params["path"].as_str().unwrap_or_default());
+    let Some(target) = resolve_inside(root, &requested) else {
+        return Err((-32002, format!("拒绝读取项目之外的路径: {}", requested.display())));
+    };
     let content = std::fs::read_to_string(&target).map_err(|e| (-32002, e.to_string()))?;
     let start = params["line"].as_u64().map(|n| (n.saturating_sub(1)) as usize);
     let content = match start {
@@ -449,13 +482,10 @@ fn read_file(root: &Arc<Mutex<Option<PathBuf>>>, params: &Value) -> Result<Value
 }
 
 fn write_file(root: &Arc<Mutex<Option<PathBuf>>>, params: &Value) -> Result<Value, (i32, String)> {
-    let target = PathBuf::from(params["path"].as_str().unwrap_or_default());
-    let parent_ok = target
-        .parent()
-        .is_some_and(|parent| parent.canonicalize().is_ok_and(|p| root.lock().expect("root lock").as_ref().is_some_and(|r| p.starts_with(r))));
-    if !parent_ok {
-        return Err((-32002, format!("拒绝写入项目之外的路径: {}", target.display())));
-    }
+    let requested = PathBuf::from(params["path"].as_str().unwrap_or_default());
+    let Some(target) = resolve_inside(root, &requested) else {
+        return Err((-32002, format!("拒绝写入项目之外的路径: {}", requested.display())));
+    };
     if let Some(parent) = target.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

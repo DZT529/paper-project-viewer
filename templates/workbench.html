@@ -5400,7 +5400,11 @@
           lines.push("");
         });
         lines.push("---");
-        lines.push("修改完成后，请按 `LEDGER_SPEC.md` 规范向 `outputs/revision_ledger.jsonl` 追加对应的 `revision` 与 `comment_result` 事件。");
+        var ver = DATA.version_tag || "";
+        lines.push("修改完成后，向 `outputs/revision_ledger.jsonl` 末尾纯追加两行 JSON（UTF-8，每行一条，不改写已有行；若项目有 `LEDGER_SPEC.md`，以该规范为准）：");
+        lines.push('1. `{"event_id":"evt-' + ver + '-<序号>","event_type":"revision","date":"YYYY-MM-DD","from_version":"' + ver + '","to_version":"' + ver + '","actor":"agent","target_type":"paragraph","file":"<文件>","section":"<章节>","figure":null,"anchor":{"quote":"<改后锚点句>","prefix":"","suffix":"","para_index":0},"before_snippet":"<改前>","after_snippet":"<改后>","reason_tag":"批注修订","why":"<改了什么、为什么>","trigger":"作者批注 <comment_id>","comment_id":"<comment_id>"}`');
+        lines.push('2. `{"event_id":"evt-' + ver + '-c<序号>","event_type":"comment_result","date":"YYYY-MM-DD","comment_id":"<comment_id>","to_version":"' + ver + '","resolution":"applied|partial|rejected|needs_confirm","actor":"agent","why":"<处理说明>","ref_revision_id":"<第 1 条 event_id>"}`');
+        lines.push("未采纳（rejected）须在 `why` 说明证据原因；无法确定位置时先向作者核实。");
         return lines.join("\n");
       }
 
