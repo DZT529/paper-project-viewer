@@ -11,7 +11,7 @@ const state = {
   name: '',
   tree: [],          // [{item, open, kids, loading, error}]
   selected: null,    // path highlighted in the tree
-  view: 'empty',     // 'empty' | 'scanning' | 'review' | 'text' | 'image'
+  view: 'empty',     // 'empty' | 'review' | 'text' | 'image'
   review: null,      // last generated review page, kept so you can come back to it
   wide: false,       // review page fills the window
   scanning: false,
@@ -68,6 +68,8 @@ const IMAGE_DOC = '<!DOCTYPE html><style>html,body{height:100%;margin:0}body{dis
 // whole file, no inline style on this page for CSP to refuse.
 const RAW_DOC = '<!DOCTYPE html><style>body{font:13px/1.65 "Consolas",monospace;white-space:pre-wrap;padding:18px 22px;margin:0;color:#1B2430;line-height:1.65}</style><body></body>';
 
+const CHAT_INTRO = '把审阅意见写在这里交给本地 agent。它只看到你写的字，不会自己读历史版本。';
+
 const fmt = size => {
   if (size == null) return '';
   if (size < 1024) return size + ' B';
@@ -103,6 +105,8 @@ function render() {
     const node = $(id);
     node.classList.toggle('on', n === step);
     node.classList.toggle('done', n < step);
+    if (n === step) node.setAttribute('aria-current', 'step');
+    else node.removeAttribute('aria-current');
   }
 
   $('scan').disabled = !opened || busy;
@@ -126,15 +130,23 @@ function render() {
   $('refreshTree').disabled = !opened || busy;
   $('placeholderPick').hidden = opened;
 
-  const sendable = opened && !state.asking && $('ask').value.trim().length > 0;
+  // The agent list arrives after the first paint, so an empty list means "not
+  // known yet" rather than "missing"; only a known-missing agent blocks sending.
+  const chosen = state.agents.list.find(a => a.name === state.agents.selected);
+  const agentKnown = state.agents.list.length > 0;
+  const agentMissing = agentKnown && !(chosen && chosen.available);
+  const sendable = opened && !state.asking && !agentMissing && $('ask').value.trim().length > 0;
   $('send').disabled = !sendable;
   $('cancelAsk').hidden = !state.asking;
+  $('clearChat').disabled = state.asking;
   $('note').textContent = state.asking
     ? 'agent 工作中，点“停止”可中止'
     : !opened ? '先打开项目文件夹'
+    : agentMissing ? '选中的 agent 没装好，换一个或点“检查”'
     : !hasReview ? '还没生成审阅页面，agent 也能直接用'
     : '';
-  for (const chip of document.querySelectorAll('.chip')) chip.disabled = !opened || state.asking;
+  $('note').classList.toggle('warn', agentMissing);
+  for (const chip of document.querySelectorAll('.chip')) chip.disabled = !opened || state.asking || agentMissing;
 }
 
 // ---------------------------------------------------------------- tree
@@ -192,16 +204,23 @@ async function toggle(node) {
   renderTree();
 }
 
+function resetChat() {
+  const box = $('messages');
+  box.textContent = '';
+  box.append(el('div', 'msg sys', CHAT_INTRO));
+}
+
 function resetProject(loaded) {
-  // Opening another project drops the old page: a review under a new folder name
-  // would read as if it belonged to that folder. Any scan or agent turn still
-  // running belongs to the old project and is cancelled.
+  // Opening another project drops the old page and the old conversation: a review
+  // or a reply under a new folder name would read as if it belonged to that folder.
+  // Any scan or agent turn still running belongs to the old project and is cancelled.
   state.opSeq++;
   invoke('cancel_op').catch(() => {});
   Object.assign(state, {
     root: loaded.root, name: loaded.name, tree: loaded.children.map(item => ({ item })),
     selected: null, view: 'empty', review: null, wide: false, scanning: false, asking: false,
   });
+  resetChat();
   showPlaceholder('已打开 ' + loaded.name, '点“生成审阅”看版本脉络与对比，或点左侧文件查看内容。');
   renderTree();
   setHint('已打开项目 · 点“生成审阅”或 Ctrl+R');
@@ -216,7 +235,11 @@ function clearOutline() {
   $('outlineCount').textContent = '';
   $('tabOutline').disabled = true;
   if (!$('paneOutline').hidden) {
-    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('on', t.dataset.pane === 'files');
+    for (const t of document.querySelectorAll('.tab')) {
+      const on = t.dataset.pane === 'files';
+      t.classList.toggle('on', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    }
     $('paneFiles').hidden = false;
     $('paneOutline').hidden = true;
   }
@@ -407,6 +430,7 @@ async function refreshAgents() {
     $('agentState').textContent = '检查失败';
     $('agentDot').className = 'dot bad';
   }
+  render();
 }
 
 function bubble(cls, text) {
@@ -430,13 +454,25 @@ async function sendAsk() {
     pending.remove();
     if (seq !== state.opSeq) return;
     if (r.ok) {
-      const b = bubble('agent', r.text || '(没有文字回复)');
+      const reply = r.text || '(没有文字回复)';
+      const b = bubble('agent', reply);
       if (r.tools && r.tools.length) {
         const box = el('div', 'tools');
         box.append(el('div', 'muted', '本次用到：'));
         for (const t of r.tools.slice(0, 12)) box.append(el('div', '', '· ' + t));
         b.append(box);
       }
+      const copy = el('button', 'ghost copy', '复制');
+      copy.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(reply);
+          copy.textContent = '已复制';
+        } catch {
+          copy.textContent = '复制失败';
+        }
+        setTimeout(() => { copy.textContent = '复制'; }, 1200);
+      };
+      b.append(copy);
     } else {
       bubble('err', '失败：' + r.error);
     }
@@ -454,7 +490,6 @@ async function cancelAll() {
   state.opSeq++;
   state.scanning = false;
   state.asking = false;
-  if (state.view === 'scanning') state.view = state.review ? 'review' : 'empty';
   render();
   await invoke('cancel_op').catch(() => {});
   setHint('已取消');
@@ -492,16 +527,31 @@ $('expand').onclick = () => {
   render();
 };
 $('refreshTree').onclick = async () => {
+  // Re-reads the file list only; the review page and the conversation stay put.
   if (!state.root) return;
   try {
-    resetProject(await invoke('load_folder', { path: state.root }));
+    const loaded = await invoke('load_folder', { path: state.root });
+    state.tree = loaded.children.map(item => ({ item }));
+    state.selected = null;
+    renderTree();
+    render();
+    setHint('已重新读取文件列表');
   } catch (e) {
     setHint(errText(e), true);
   }
 };
+$('placeholderPick').onclick = pickFolder;
+$('clearChat').onclick = () => {
+  if (state.asking) return;
+  resetChat();
+};
 for (const tab of document.querySelectorAll('.tab')) {
   tab.onclick = () => {
-    for (const t of document.querySelectorAll('.tab')) t.classList.toggle('on', t === tab);
+    for (const t of document.querySelectorAll('.tab')) {
+      const on = t === tab;
+      t.classList.toggle('on', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    }
     $('paneFiles').hidden = tab.dataset.pane !== 'files';
     $('paneOutline').hidden = tab.dataset.pane !== 'outline';
     if (tab.dataset.pane === 'outline' && !$('outline').childElementCount) indexOutline();
@@ -521,8 +571,15 @@ $('ask').onkeydown = e => {
 };
 for (const chip of document.querySelectorAll('.chip')) {
   chip.onclick = () => {
-    $('ask').value = chip.dataset.fill;
-    $('ask').focus();
+    const ask = $('ask');
+    const fill = chip.dataset.fill;
+    const current = ask.value.trim();
+    // A chip replaces an empty box or its own text; typed words are kept and the
+    // prompt is added on a new line so nothing the reader wrote is lost.
+    const own = [...document.querySelectorAll('.chip')].some(c => c.dataset.fill === current);
+    if (!current || own) ask.value = fill;
+    else ask.value = ask.value.replace(/\s+$/, '') + '\n' + fill;
+    ask.focus();
     render();
   };
 }

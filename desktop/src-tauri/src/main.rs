@@ -4,8 +4,8 @@
 //! folder, streams the generated review page, and talks to a local agent over ACP.
 //! Nothing here writes into the project folder.
 //!
-//! Operation gating: the window may hold one operation at a time. `start_op` is the
-//! only way to take that slot and it refuses while another is held, so a double
+//! Operation gating: the window may hold one operation at a time. `take` is the
+//! only way to claim that slot and it refuses while another is held, so a double
 //! click or a pending prompt cannot start a second scan or a second agent turn.
 //! `cancel_op` releases the slot and marks the work as abandoned, so a result that
 //! still arrives afterwards is discarded instead of landing on a newer page.
@@ -87,20 +87,10 @@ fn take(state: &AppState, op: &str, preempt: bool) -> bool {
 }
 
 #[tauri::command]
-fn start_op(op: String, preempt: bool, state: State<'_, AppState>) -> bool {
-    take(&state, &op, preempt)
-}
-
-#[tauri::command]
 fn cancel_op(state: State<'_, AppState>) {
     state.aborted.store(true, Ordering::SeqCst);
     *state.current.lock().expect("current lock") = None;
     state.agent.cancel();
-}
-
-#[tauri::command]
-fn busy(state: State<'_, AppState>) -> Option<String> {
-    state.current.lock().expect("current lock").clone()
 }
 
 #[tauri::command]
@@ -259,9 +249,7 @@ fn main() {
             agent: acp::Agent::default(),
         })
         .invoke_handler(tauri::generate_handler![
-            start_op,
             cancel_op,
-            busy,
             initial_folder,
             load_folder,
             list_dir,
@@ -275,6 +263,7 @@ fn main() {
             ask
         ])
         .setup(|app| {
+            project::clean_staging();
             if let Some(arg) = std::env::args().nth(1) {
                 // A folder passed on the command line wins; anything that isn't one is
                 // a webview/Chromium switch and must not stop the window from showing.

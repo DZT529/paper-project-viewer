@@ -26,10 +26,10 @@
 <div id="app">
   <aside id="side">
     <div class="tabs" role="tablist">
-      <button class="tab on" data-pane="files" role="tab">文件</button>
-      <button class="tab" data-pane="outline" role="tab" id="tabOutline" disabled>目录</button>
+      <button class="tab on" data-pane="files" role="tab" aria-selected="true" aria-controls="paneFiles">文件</button>
+      <button class="tab" data-pane="outline" role="tab" id="tabOutline" aria-selected="false" aria-controls="paneOutline" disabled>目录</button>
     </div>
-    <div class="pane" id="paneFiles">
+    <div class="pane" id="paneFiles" role="tabpanel">
       <div class="pane-head">
         <span class="grow ellipsis" id="pathCrumbs">未打开项目</span>
         <span class="muted" id="treeMeta"></span>
@@ -39,7 +39,7 @@
         <div class="empty-tree">还没有打开项目。<br>点左上角，或把文件夹拖进来。<br><span class="muted">这里只读：不改名、不删文件。</span></div>
       </div>
     </div>
-    <div class="pane" id="paneOutline" hidden>
+    <div class="pane" id="paneOutline" role="tabpanel" hidden>
       <div class="pane-head"><span class="grow">文档章节</span><span class="muted" id="outlineCount"></span></div>
       <div id="outline" class="scroll"></div>
     </div>
@@ -71,6 +71,7 @@
       <select id="agent" title="本地 agent"></select>
       <button class="ghost" id="refreshAgents" title="重新检查">检查</button>
       <span class="muted" id="agentState"></span>
+      <button class="ghost" id="clearChat" title="清空对话记录">清空</button>
     </div>
     <div id="messages" class="scroll">
       <div class="msg sys">把审阅意见写在这里交给本地 agent。它只看到你写的字，不会自己读历史版本。</div>

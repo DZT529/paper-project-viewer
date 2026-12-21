@@ -41,7 +41,6 @@ pub struct Status {
     agents: Vec<AgentInfo>,
     selected: String,
     session: bool,
-    busy: bool,
 }
 
 #[derive(Serialize)]
@@ -140,7 +139,6 @@ impl Agent {
                 .collect(),
             selected: self.selected.lock().expect("selected lock").clone(),
             session: running.as_ref().is_some_and(|r| r.session.is_some()),
-            busy: false,
         }
     }
 

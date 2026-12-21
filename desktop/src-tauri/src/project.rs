@@ -106,21 +106,47 @@ pub enum Launch {
     InApp(PathBuf),
 }
 
+/// FNV-1a over the canonical path, so two files with the same name in different
+/// folders get different staged copies instead of overwriting each other.
+fn path_hash(path: &Path) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.to_string_lossy().as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn staging_dir() -> PathBuf {
+    std::env::temp_dir().join("paper-project-viewer").join("open")
+}
+
 /// Copies a document into the app's own temp folder and returns that copy's path.
 /// The page needs a URL it may load, which a project path outside the app's origin
 /// is not; the copy is read from the project and never written back, and it is
 /// replaced on every open so an edited file is never shown stale.
 pub fn stage_copy(root: &Path, path: &str) -> Result<String, String> {
     let source = resolve(root, path)?;
-    let dir = std::env::temp_dir().join("paper-project-viewer").join("open");
+    let dir = staging_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建临时目录: {e}"))?;
     let name = source
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "document.pdf".into());
-    let target = dir.join(name);
+        .unwrap_or_else(|| "document".into());
+    let target = dir.join(format!("{:016x}-{name}", path_hash(&source)));
     std::fs::copy(&source, &target).map_err(|e| format!("无法读取 {}: {e}", source.display()))?;
-    Ok(target.display().to_string())
+    Ok(display(&target))
+}
+
+/// Drops staged copies left from an earlier run; the folder holds only files this
+/// app created, and every open copies its document again.
+pub fn clean_staging() {
+    let dir = staging_dir();
+    if let Ok(items) = std::fs::read_dir(&dir) {
+        for item in items.flatten() {
+            let _ = std::fs::remove_file(item.path());
+        }
+    }
 }
 
 pub fn document_to_open(root: &Path, path: &str) -> Result<Launch, String> {

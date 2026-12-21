@@ -64,6 +64,9 @@ button.primary { background:var(--navy); color:#fff; border-color:var(--navy); }
 button.primary:hover:not(:disabled) { background:var(--navy-2); }
 button.ghost { border-color:transparent; color:var(--muted); padding:4px 8px; }
 button.ghost:hover:not(:disabled) { color:var(--navy); background:var(--bg); }
+button:focus-visible, select:focus-visible, textarea:focus-visible {
+  outline:2px solid var(--blue); outline-offset:1px;
+}
 select { border:1px solid var(--line); border-radius:6px; padding:4px 7px; background:var(--panel); max-width:170px; }
 
 /* ---------- layout ---------- */
@@ -124,6 +127,7 @@ body.wide #app { grid-template-columns:minmax(0,1fr); }
   border-bottom:1px solid var(--line); font-size:12px; color:var(--muted); min-height:40px;
 }
 #stageBar.bad #hint { color:var(--bad); }
+#stageBar.bad { background:#FDF5F5; }
 #drop { position:relative; flex:1; display:flex; flex-direction:column; min-height:0; }
 #drop.over::after {
   content:"松开以打开这个文件夹"; position:absolute; inset:12px; z-index:2;
@@ -151,6 +155,7 @@ body.wide #app { grid-template-columns:minmax(0,1fr); }
 .msg.sys { background:none; color:var(--faint); font-size:12px; padding:0 2px; }
 .msg.err { background:#FCEFEF; border:1px solid #F0C9C9; color:var(--bad); }
 .msg .tools { margin-top:8px; padding-top:6px; border-top:1px dashed var(--line); font-size:11px; color:var(--muted); }
+.msg .copy { display:block; margin:6px 0 0 auto; font-size:11px; padding:2px 8px; }
 
 #composer { flex:none; padding:10px 12px 12px; border-top:1px solid var(--line); }
 .quick { display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px; }
@@ -166,7 +171,13 @@ body.wide #app { grid-template-columns:minmax(0,1fr); }
 #ask:focus { border-color:var(--blue); box-shadow:0 0 0 3px rgba(46,111,183,.12); }
 .btns { display:flex; align-items:center; gap:8px; margin-top:8px; }
 .note { flex:1; font-size:11px; color:var(--faint); }
+.note.warn { color:var(--warn); }
+#agentState { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 
 .dot { width:7px; height:7px; border-radius:50%; background:var(--faint); flex:none; }
 .dot.ok { background:var(--ok); }
 .dot.bad { background:var(--bad); }
+
+@media (prefers-reduced-motion: reduce) {
+  * { animation-duration:.01ms !important; transition-duration:.01ms !important; }
+}

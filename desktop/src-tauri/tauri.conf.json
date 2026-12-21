@@ -10,9 +10,10 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "Paper Project Viewer",
+        "title": "科研审阅工作台",
         "width": 1400,
         "height": 900,
+        "maximized": true,
         "minWidth": 940,
         "minHeight": 620,
         "dragDropEnabled": true
