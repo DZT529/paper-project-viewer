@@ -1434,6 +1434,7 @@
     }
 
     .cmt-card:hover { background: #FFFDF8; }
+    .cmt-card.is-applied { border-left-color: var(--ins-ink); }
 
     .cmt-head {
       display: flex;
@@ -1557,6 +1558,17 @@
       padding: 1px 6px;
       border-radius: 3px;
       font-weight: 600;
+    }
+
+    .cmt-res.is-partial,
+    .cmt-res.is-needs_confirm {
+      color: var(--amber);
+      background: var(--amber-bg);
+    }
+
+    .cmt-res.is-rejected {
+      color: var(--del-ink);
+      background: var(--del-bg);
     }
 
     /* Floating selection pill */
@@ -2776,6 +2788,10 @@
           var index = p.para_index - (c.target_type === "gap" ? 1 : 0);
           return index >= 0 && !s.paragraphs.some(q => q.target_idx === index);
         });
+      }
+
+      function resClass(res) {
+        return res && res.resolution ? " is-" + String(res.resolution).replace(/[^a-z_]/g, "") : "";
       }
 
       function exportAnchor(c) {
@@ -4781,7 +4797,7 @@
         if (paraComments.length) {
           paraComments.forEach(function (c) {
             var res = DATA.comment_results && DATA.comment_results[c.comment_id];
-            var resHtml = res ? '<span class="cmt-res" title="' + esc(res.why || "") + '">' + esc(res.resolution) + "</span>" : "";
+            var resHtml = res ? '<span class="cmt-res' + resClass(res) + '" title="' + esc(res.why || "") + '">' + esc(res.resolution) + "</span>" : "";
             var isEditing = state.editingCommentId === c.comment_id;
             if (isEditing) {
               var isAppliedEdit = !!(res && res.resolution === "applied");
@@ -4792,7 +4808,7 @@
               html.push(
                 '<div class="cmt-card is-editing">' +
                   '<div class="cmt-head">' +
-                    '<span class="cmt-loc">' + (staleAnchor(c,ms) ? "位置待核对 · " : "") + esc(scopeLabel(c)) + "</span>" +
+                    '<span class="cmt-loc">' + (staleAnchor(c,ms) ? '<span class="r-stale">位置待核对</span> · ' : "") + esc(scopeLabel(c)) + "</span>" +
                     '<button type="button" class="cmt-del" data-del-cmt="' + esc(c.comment_id) + '">删除</button>' +
                   "</div>" +
                   (c.target_type === "linked" ? linkedQuotes(c,false,true) :
@@ -4811,9 +4827,9 @@
             } else {
               var editLbl = (res && res.resolution === "applied") ? "追评" : "编辑";
               html.push(
-                '<div class="cmt-card" data-focus-cmt-id="' + esc(c.comment_id) + '">' +
+                '<div class="cmt-card' + (res && res.resolution === "applied" ? " is-applied" : "") + '" data-focus-cmt-id="' + esc(c.comment_id) + '">' +
                   '<div class="cmt-head">' +
-                    '<span class="cmt-loc">' + (staleAnchor(c,ms) ? "位置待核对 · " : "") + esc(scopeLabel(c)) + "</span>" +
+                    '<span class="cmt-loc">' + (staleAnchor(c,ms) ? '<span class="r-stale">位置待核对</span> · ' : "") + esc(scopeLabel(c)) + "</span>" +
                     '<span class="cmt-actions">' +
                       '<button type="button" class="cmt-edit-btn" data-edit-cmt="' + esc(c.comment_id) + '">' + editLbl + "</button>" +
                       '<button type="button" class="cmt-del" data-del-cmt="' + esc(c.comment_id) + '">删除</button>' +
@@ -4836,7 +4852,7 @@
           html.push('<div class="insp-head" style="margin-top:12px;"><h3 class="insp-title">图件批注</h3><span class="insp-sub">' + figComments.length + " 条</span></div>");
           figComments.forEach(function (fc) {
             var fRes = DATA.comment_results && DATA.comment_results[fc.comment_id];
-            var fResHtml = fRes ? '<span class="cmt-res" title="' + esc(fRes.why || "") + '">' + esc(fRes.resolution) + "</span>" : "";
+            var fResHtml = fRes ? '<span class="cmt-res' + resClass(fRes) + '" title="' + esc(fRes.why || "") + '">' + esc(fRes.resolution) + "</span>" : "";
             if (state.editingCommentId === fc.comment_id) {
               var fIsApp = !!(fRes && fRes.resolution === "applied");
               html.push(
@@ -4855,7 +4871,7 @@
             } else {
               var fEditLbl = (fRes && fRes.resolution === "applied") ? "追评" : "编辑";
               html.push(
-                '<div class="cmt-card" data-goto-fig="' + esc(fc.figure) + '">' +
+                '<div class="cmt-card' + (fRes && fRes.resolution === "applied" ? " is-applied" : "") + '" data-goto-fig="' + esc(fc.figure) + '">' +
                   '<div class="cmt-head">' +
                     '<span class="cmt-loc">图件 · ' + esc(scopeLabel(fc)) + regionButton(fc) + "</span>" +
                     '<span class="cmt-actions">' +
@@ -5079,7 +5095,7 @@
         );
         figCmts.forEach(function (c) {
           var figRes = DATA.comment_results && DATA.comment_results[c.comment_id];
-          var figResHtml = figRes ? '<span class="cmt-res" title="' + esc(figRes.why || "") + '">' + esc(figRes.resolution) + "</span>" : "";
+          var figResHtml = figRes ? '<span class="cmt-res' + resClass(figRes) + '" title="' + esc(figRes.why || "") + '">' + esc(figRes.resolution) + "</span>" : "";
           if (state.editingCommentId === c.comment_id) {
             var figIsApp = !!(figRes && figRes.resolution === "applied");
             parts.push(
@@ -5098,7 +5114,7 @@
           } else {
             var figEditLbl = (figRes && figRes.resolution === "applied") ? "追评" : "编辑";
             parts.push(
-              '<div class="cmt-card">' +
+              '<div class="cmt-card' + (figRes && figRes.resolution === "applied" ? " is-applied" : "") + '">' +
                 '<div class="cmt-head"><span class="cmt-loc">' + esc(scopeLabel(c)) + regionButton(c) + '</span>' +
                   '<span class="cmt-actions">' +
                     '<button type="button" class="cmt-edit-btn" data-edit-cmt="' + esc(c.comment_id) + '">' + figEditLbl + "</button>" +

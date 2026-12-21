@@ -287,14 +287,9 @@ function selectPane(name) {
 
 function showPlaceholder(title, body) {
   clearOutline();
-  const card = $('placeholder').querySelector('.card');
-  card.textContent = '';
-  card.append(el('div', 'big', title), el('p', '', body));
-  const pick = el('button', 'primary', '选择文件夹');
-  pick.id = 'placeholderPick';
-  pick.hidden = !!state.root;
-  pick.onclick = pickFolder;
-  card.append(pick, el('div', 'keys', 'Ctrl+O 打开 · Ctrl+R 重新扫描 · Ctrl+Enter 发送 · Esc 取消'));
+  $('placeholderTitle').textContent = title;
+  $('placeholderBody').textContent = body;
+  $('placeholderPick').hidden = !!state.root;
   $('placeholder').hidden = false;
   const p = $('preview');
   p.hidden = true;
@@ -378,7 +373,7 @@ async function openDocument(item) {
 
 // The review page is kept in memory after a scan, so switching to a text file and
 // back does not pay for another scan.
-function showReview(hint = '审阅页面 · Ctrl+R 可以重扫', bad = false) {
+function showReview(hint = '审阅页面 · Ctrl+R 可以重扫', bad = false, view = null) {
   if (!state.review) return;
   state.view = 'review';
   state.selected = null;
@@ -386,11 +381,34 @@ function showReview(hint = '审阅页面 · Ctrl+R 可以重扫', bad = false) {
   const p = $('preview');
   $('placeholder').hidden = true;
   p.hidden = false;
-  p.onload = () => indexOutline();
+  p.onload = () => {
+    indexOutline();
+    if (view) switchReviewView(view);
+  };
   p.srcdoc = state.review;
   renderTree();
   if (state.versions && !$('paneVersions').hidden) renderVersions();
   setHint(hint, bad);
+}
+
+const REVIEW_VIEW_LABEL = { review: '文稿审阅', figures: '图件演进', timeline: '历代脉络', files: '文件与归档' };
+
+function switchReviewView(view) {
+  const spv = $('preview').contentWindow && $('preview').contentWindow.__spv;
+  if (spv && spv.showView) spv.showView(view);
+}
+
+// The versions pane reads the payload embedded in the review page; its shortcuts
+// jump straight to that page's own figures/timeline views instead of a second copy.
+function openReviewView(view) {
+  if (!state.review) return;
+  const label = REVIEW_VIEW_LABEL[view] || view;
+  if (state.view === 'review' && $('preview').contentWindow && $('preview').contentWindow.__spv) {
+    switchReviewView(view);
+    setHint('已切到审阅页 · ' + label);
+    return;
+  }
+  showReview('已切到审阅页 · ' + label, false, view);
 }
 
 async function buildReview() {
@@ -481,6 +499,16 @@ function renderVersions() {
   const timeline = data.timeline || [];
   const archives = data.archives || [];
   $('versionsCount').textContent = manuscripts.reduce((n, ms) => n + (ms.all_versions || []).length, 0) + ' 版';
+
+  const quick = el('div', 'ver-shortcuts');
+  quick.append(el('span', 'muted', '在审阅页打开'));
+  for (const view of ['figures', 'timeline', 'files']) {
+    const b = el('button', 'ghost ver-shortcut', REVIEW_VIEW_LABEL[view]);
+    b.title = '切到审阅页的“' + REVIEW_VIEW_LABEL[view] + '”';
+    b.onclick = () => openReviewView(view);
+    quick.append(b);
+  }
+  box.append(quick);
 
   if (state.restore) {
     const card = el('div', 'restore-card');
